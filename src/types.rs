@@ -1,21 +1,78 @@
 use crate::errors::XylemError;
-use chrono::NaiveDateTime;
+use jiff::civil::DateTime;
+use jiff::tz::Offset;
+use jiff::Timestamp;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use std::str::FromStr;
 
-// Hive datetime format: YYYY-MM-DDTHH:MM:SS
+// Hive datetime format: YYYY-MM-DDTHH:MM:SS (always UTC)
 const HIVE_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HiveTime(pub NaiveDateTime);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HiveTime(Timestamp);
+
+impl HiveTime {
+    /// Construct a `HiveTime` from Unix timestamp seconds (UTC).
+    pub fn from_unix_timestamp(secs: i64) -> Result<Self, XylemError> {
+        let ts = Timestamp::from_second(secs).map_err(|e| {
+            XylemError::SerializationError(format!("invalid unix timestamp {}: {}", secs, e))
+        })?;
+        Ok(HiveTime(ts))
+    }
+
+    /// Return the Unix timestamp in whole seconds (UTC).
+    pub fn unix_timestamp(&self) -> i64 {
+        self.0.as_second()
+    }
+
+    /// Return the current UTC time truncated to whole seconds.
+    pub fn now_utc() -> Self {
+        let secs = Timestamp::now().as_second();
+        HiveTime(Timestamp::from_second(secs).expect("system clock within valid timestamp range"))
+    }
+
+    /// Parse a Hive UTC timestamp string (`YYYY-MM-DDTHH:MM:SS`).
+    pub fn parse(s: &str) -> Result<Self, XylemError> {
+        let dt = DateTime::strptime(HIVE_TIME_FORMAT, s).map_err(|e| {
+            XylemError::SerializationError(format!("invalid HiveTime '{}': {}", s, e))
+        })?;
+        let ts = Offset::UTC.to_timestamp(dt).map_err(|e| {
+            XylemError::SerializationError(format!("HiveTime out of range '{}': {}", s, e))
+        })?;
+        Ok(HiveTime(ts))
+    }
+
+    /// Return a new `HiveTime` shifted by `secs` seconds (positive or negative).
+    pub fn add_seconds(&self, secs: i64) -> Result<Self, XylemError> {
+        let new_secs = self.0.as_second().checked_add(secs).ok_or_else(|| {
+            XylemError::SerializationError("HiveTime timestamp overflow".to_string())
+        })?;
+        Self::from_unix_timestamp(new_secs)
+    }
+}
+
+impl fmt::Display for HiveTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dt = Offset::UTC.to_datetime(self.0);
+        write!(f, "{}", dt.strftime(HIVE_TIME_FORMAT))
+    }
+}
+
+impl FromStr for HiveTime {
+    type Err = XylemError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
 
 impl Serialize for HiveTime {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let s = self.0.format(HIVE_TIME_FORMAT).to_string();
-        serializer.serialize_str(&s)
+        serializer.serialize_str(&self.to_string())
     }
 }
 
@@ -25,8 +82,7 @@ impl<'de> Deserialize<'de> for HiveTime {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        let dt = NaiveDateTime::parse_from_str(&s, HIVE_TIME_FORMAT).map_err(de::Error::custom)?;
-        Ok(HiveTime(dt))
+        HiveTime::parse(&s).map_err(de::Error::custom)
     }
 }
 
@@ -929,5 +985,32 @@ mod tests {
         });
         let op_zero: AppliedOperation = serde_json::from_value(with_zero).unwrap();
         assert!(!op_zero.virtual_op);
+    }
+
+    #[test]
+    fn test_hive_time_roundtrip_and_helpers() {
+        let t = HiveTime::parse("2026-06-15T12:30:45").unwrap();
+        assert_eq!(t.to_string(), "2026-06-15T12:30:45");
+        assert_eq!("2026-06-15T12:30:45".parse::<HiveTime>().unwrap(), t);
+
+        let ts = t.unix_timestamp();
+        assert_eq!(HiveTime::from_unix_timestamp(ts).unwrap(), t);
+
+        let plus_min = t.add_seconds(60).unwrap();
+        assert_eq!(plus_min.to_string(), "2026-06-15T12:31:45");
+        assert!(plus_min > t);
+
+        let json_val = serde_json::to_value(t).unwrap();
+        assert_eq!(json_val, json!("2026-06-15T12:30:45"));
+        let decoded: HiveTime = serde_json::from_value(json_val).unwrap();
+        assert_eq!(decoded, t);
+
+        // Hive sentinel timestamp for no active powerdown
+        let sentinel = HiveTime::parse("1969-12-31T23:59:59").unwrap();
+        assert_eq!(sentinel.unix_timestamp(), -1);
+        assert_eq!(sentinel.to_string(), "1969-12-31T23:59:59");
+
+        let now = HiveTime::now_utc();
+        assert!(now.unix_timestamp() > 1_700_000_000);
     }
 }

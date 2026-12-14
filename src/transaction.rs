@@ -39,13 +39,7 @@ impl Transaction {
         pos += 4;
         let exp_seconds = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
         pos += 4;
-        let expiration = HiveTime(
-            chrono::DateTime::from_timestamp(exp_seconds as i64, 0)
-                .map(|dt| dt.naive_utc())
-                .ok_or_else(|| {
-                    XylemError::SerializationError("invalid expiration timestamp".to_string())
-                })?,
-        );
+        let expiration = HiveTime::from_unix_timestamp(exp_seconds as i64)?;
 
         let ops_count = deserialize_varint(bytes, &mut pos)? as usize;
         let mut operations: Vec<Box<dyn Operation>> = Vec::with_capacity(ops_count);
@@ -77,7 +71,7 @@ impl Transaction {
         // Write ref_block_prefix (u32 little-endian)
         buf.extend_from_slice(&self.ref_block_prefix.to_le_bytes());
         // Write expiration (u32 Unix timestamp little-endian)
-        let exp_seconds = self.expiration.0.and_utc().timestamp() as u32;
+        let exp_seconds = self.expiration.unix_timestamp() as u32;
         buf.extend_from_slice(&exp_seconds.to_le_bytes());
 
         // Write operations length (varint)
@@ -178,12 +172,11 @@ mod tests {
     use super::*;
     use crate::operations::{Transfer, Vote};
     use crate::types::HiveTime;
-    use chrono::NaiveDateTime;
 
     #[test]
     fn test_transaction_serialization() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(1234, 56789, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(1234, 56789, expiration);
 
         let vote = Vote {
             voter: "alice".to_string(),
@@ -204,16 +197,16 @@ mod tests {
 
     #[test]
     fn test_transaction_id() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let tx = Transaction::new(1234, 56789, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let tx = Transaction::new(1234, 56789, expiration);
         let id = tx.id().unwrap();
         assert_eq!(id.len(), 40); // 20 bytes hex string is 40 chars
     }
 
     #[test]
     fn test_verify_authority() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(1234, 56789, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(1234, 56789, expiration);
 
         let vote = Vote {
             voter: "alice".to_string(),
@@ -244,8 +237,8 @@ mod tests {
 
     #[test]
     fn test_transfer_roundtrip() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(1234, 56789, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(1234, 56789, expiration);
 
         let transfer = Transfer {
             from: "alice".to_string(),
@@ -272,8 +265,8 @@ mod tests {
 
     #[test]
     fn test_vote_roundtrip() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(100, 200, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(100, 200, expiration);
 
         let vote = Vote {
             voter: "alice".to_string(),
@@ -303,8 +296,8 @@ mod tests {
     fn test_comment_roundtrip() {
         use crate::operations::Comment;
 
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(100, 200, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(100, 200, expiration);
 
         let comment = Comment {
             parent_author: "".to_string(),
@@ -337,8 +330,8 @@ mod tests {
     fn test_custom_json_roundtrip() {
         use crate::operations::CustomJson;
 
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(100, 200, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(100, 200, expiration);
 
         let cj = CustomJson {
             id: "follow".to_string(),
@@ -369,8 +362,8 @@ mod tests {
 
     #[test]
     fn test_multiple_operations_roundtrip() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(500, 99999, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(500, 99999, expiration);
 
         let vote = Vote {
             voter: "alice".to_string(),
@@ -409,8 +402,8 @@ mod tests {
 
     #[test]
     fn test_from_bytes_invalid_op_id() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(100, 200, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(100, 200, expiration);
         // Vote with empty strings to create minimal bytes, then corrupt the op ID
         let vote = Vote {
             voter: "a".to_string(),
@@ -431,8 +424,8 @@ mod tests {
 
     #[test]
     fn test_empty_memo_transfer_roundtrip() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(100, 200, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(100, 200, expiration);
 
         let transfer = Transfer {
             from: "alice".to_string(),
@@ -453,8 +446,8 @@ mod tests {
 
     #[test]
     fn test_large_varint_roundtrip() {
-        let dt = NaiveDateTime::parse_from_str("2026-05-25T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(65535, u32::MAX, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-05-25T10:00:00").unwrap();
+        let mut tx = Transaction::new(65535, u32::MAX, expiration);
 
         let vote = Vote {
             voter: "longvotername123".to_string(),
@@ -484,8 +477,8 @@ mod tests {
             TransferToSavings, TransferToVesting, WithdrawVesting,
         };
 
-        let dt = NaiveDateTime::parse_from_str("2026-06-15T12:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-        let mut tx = Transaction::new(4321, 987654321, HiveTime(dt));
+        let expiration = HiveTime::parse("2026-06-15T12:00:00").unwrap();
+        let mut tx = Transaction::new(4321, 987654321, expiration);
 
         tx.append_op(Box::new(TransferToVesting {
             from: "hotwallet".to_string(),

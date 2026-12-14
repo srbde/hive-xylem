@@ -1,6 +1,6 @@
 [package]
 name = "hive-xylem"
-version = "0.1.7"
+version = "0.2.0"
 edition = "2021"
 description = "Modern, secure, and high-performance Rust SDK for the Hive blockchain."
 license = "MIT OR Apache-2.0"
@@ -19,7 +19,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1.38", features = ["full"] }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 aes = "0.8"
 cbc = "0.1"
 rand = "0.8"

@@ -26,7 +26,7 @@ async fn main() {
         Ok(props) => {
             println!("✓ Head Block:         {}", props.head_block_number);
             println!("  Head Block ID:      {}", props.head_block_id);
-            println!("  Time:               {}", props.time.0);
+            println!("  Time:               {}", props.time);
             println!(
                 "  Last Irreversible:  {}",
                 props.last_irreversible_block_num
