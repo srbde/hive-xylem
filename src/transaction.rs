@@ -4,6 +4,7 @@ use crate::types::{Authority, HiveTime};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[derive(Debug)]
 pub struct Transaction {
     pub ref_block_num: u16,
     pub ref_block_prefix: u32,
@@ -27,7 +28,7 @@ impl Transaction {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, XylemError> {
         let mut pos = 0;
 
-        if bytes.len() < 14 {
+        if bytes.len() < 12 {
             return Err(XylemError::SerializationError(
                 "transaction too short".to_string(),
             ));
@@ -41,14 +42,34 @@ impl Transaction {
         pos += 4;
         let expiration = HiveTime::from_unix_timestamp(exp_seconds as i64)?;
 
-        let ops_count = deserialize_varint(bytes, &mut pos)? as usize;
-        let mut operations: Vec<Box<dyn Operation>> = Vec::with_capacity(ops_count);
+        let ops_count_u64 = deserialize_varint(bytes, &mut pos)?;
+        let remaining = (bytes.len() - pos) as u64;
+        if ops_count_u64 > remaining {
+            return Err(XylemError::SerializationError(format!(
+                "operations count {} exceeds remaining {} bytes",
+                ops_count_u64, remaining
+            )));
+        }
+        let ops_count = ops_count_u64 as usize;
+        let mut operations: Vec<Box<dyn Operation>> = Vec::with_capacity(ops_count.min(64));
         for _ in 0..ops_count {
             let op_id = deserialize_varint(bytes, &mut pos)?;
             operations.push(deserialize_op(op_id, bytes, &mut pos)?);
         }
 
-        let _extensions_count = bytes[pos];
+        let extensions_count = deserialize_varint(bytes, &mut pos)?;
+        if extensions_count != 0 {
+            return Err(XylemError::SerializationError(format!(
+                "unsupported transaction extensions count: {}",
+                extensions_count
+            )));
+        }
+        if pos != bytes.len() {
+            return Err(XylemError::SerializationError(format!(
+                "unexpected trailing bytes in transaction: {} remaining",
+                bytes.len() - pos
+            )));
+        }
 
         Ok(Transaction {
             ref_block_num,
@@ -553,5 +574,66 @@ mod tests {
         assert_eq!(ops[5][0], "cancel_transfer_from_savings");
         assert_eq!(ops[5][1]["from"], "coldvault");
         assert_eq!(ops[5][1]["request_id"], 42);
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_huge_ops_count_without_oom() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&100u16.to_le_bytes());
+        bytes.extend_from_slice(&200u32.to_le_bytes());
+        bytes.extend_from_slice(&1_750_000_000u32.to_le_bytes());
+        // Huge untrusted ops_count varint (u32::MAX) in a tiny buffer
+        bytes.extend_from_slice(&crate::operations::serialize_varint(u32::MAX as u64));
+        bytes.push(0);
+
+        let err = Transaction::from_bytes(&bytes).unwrap_err();
+        assert!(err.to_string().contains("exceeds remaining"));
+    }
+
+    #[test]
+    fn test_from_bytes_missing_extensions_byte_does_not_panic() {
+        let expiration = HiveTime::parse("2026-06-15T12:00:00").unwrap();
+        let mut tx = Transaction::new(100, 200, expiration);
+        tx.append_op(Box::new(Vote {
+            voter: "alice".to_string(),
+            author: "bob".to_string(),
+            permlink: "p".to_string(),
+            weight: 100,
+        }));
+
+        let mut bytes = tx.to_bytes().unwrap();
+        // Drop the final extensions_count byte so pos == bytes.len() after ops
+        bytes.pop();
+
+        let result = Transaction::from_bytes(&bytes);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_nonzero_extensions_and_trailing_bytes() {
+        let expiration = HiveTime::parse("2026-06-15T12:00:00").unwrap();
+        let mut tx = Transaction::new(100, 200, expiration);
+        tx.append_op(Box::new(Vote {
+            voter: "alice".to_string(),
+            author: "bob".to_string(),
+            permlink: "p".to_string(),
+            weight: 100,
+        }));
+
+        let base = tx.to_bytes().unwrap();
+
+        let mut bad_ext = base.clone();
+        *bad_ext.last_mut().unwrap() = 1;
+        assert!(Transaction::from_bytes(&bad_ext)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported transaction extensions"));
+
+        let mut trailing = base;
+        trailing.push(0xAA);
+        assert!(Transaction::from_bytes(&trailing)
+            .unwrap_err()
+            .to_string()
+            .contains("trailing bytes"));
     }
 }

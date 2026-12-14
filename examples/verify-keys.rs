@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let acc = &accounts[0];
-    let vests = AssetAmount::parse(&acc.vesting_shares)?.value;
+    let vests = AssetAmount::parse(&acc.vesting_shares)?.to_f64();
     let hp = client.vests_to_hp(vests).await?;
     println!("✓ Account Name:  @{}", acc.name);
     println!("  HIVE Balance:  {}", acc.balance);

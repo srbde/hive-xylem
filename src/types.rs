@@ -86,13 +86,28 @@ impl<'de> Deserialize<'de> for HiveTime {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetAmount {
-    pub value: f64,
+    /// Integer amount in smallest base units (satoshis / micro-VESTS).
+    pub amount: i64,
+    /// Decimal precision (3 for HIVE/HBD, 6 for VESTS).
+    pub precision: u8,
+    /// Asset symbol (e.g. "HIVE", "HBD", "VESTS").
     pub symbol: String,
 }
 
 impl AssetAmount {
+    fn expected_precision(symbol: &str) -> Result<u8, XylemError> {
+        match symbol {
+            "HIVE" | "STEEM" | "HBD" | "SBD" => Ok(3),
+            "VESTS" => Ok(6),
+            _ => Err(XylemError::SerializationError(format!(
+                "unknown asset symbol: {}",
+                symbol
+            ))),
+        }
+    }
+
     pub fn parse(s: &str) -> Result<Self, XylemError> {
         let parts: Vec<&str> = s.split_whitespace().collect();
         if parts.len() != 2 {
@@ -102,31 +117,94 @@ impl AssetAmount {
             )));
         }
 
-        let value = parts[0]
-            .parse::<f64>()
-            .map_err(|e| XylemError::SerializationError(format!("invalid float value: {}", e)))?;
+        let symbol = parts[1];
+        let precision = Self::expected_precision(symbol)?;
+        let num_str = parts[0];
+
+        let (negative, unsigned_str) = match num_str.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, num_str),
+        };
+
+        let mut split = unsigned_str.split('.');
+        let whole_str = split.next().unwrap_or("");
+        let frac_str = split.next().unwrap_or("");
+        if split.next().is_some()
+            || whole_str.is_empty()
+            || !whole_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(XylemError::SerializationError(format!(
+                "invalid asset numeric value: {}",
+                num_str
+            )));
+        }
+
+        if frac_str.len() > precision as usize {
+            return Err(XylemError::SerializationError(format!(
+                "too many decimal places for {} (max {}): {}",
+                symbol, precision, num_str
+            )));
+        }
+
+        let scale = 10u128.pow(precision as u32);
+        let whole = whole_str.parse::<u128>().map_err(|e| {
+            XylemError::SerializationError(format!("invalid asset integer part: {}", e))
+        })?;
+        let frac = if frac_str.is_empty() {
+            0u128
+        } else {
+            let frac_raw = frac_str.parse::<u128>().map_err(|e| {
+                XylemError::SerializationError(format!("invalid asset fractional part: {}", e))
+            })?;
+            let pad = 10u128.pow(precision as u32 - frac_str.len() as u32);
+            frac_raw * pad
+        };
+
+        let total = whole
+            .checked_mul(scale)
+            .and_then(|v| v.checked_add(frac))
+            .ok_or_else(|| {
+                XylemError::SerializationError(format!("asset amount overflow: {}", s))
+            })?;
+
+        let amount = if negative {
+            if total == (i64::MAX as u128) + 1 {
+                i64::MIN
+            } else if total <= i64::MAX as u128 {
+                -(total as i64)
+            } else {
+                return Err(XylemError::SerializationError(format!(
+                    "asset amount underflow: {}",
+                    s
+                )));
+            }
+        } else {
+            i64::try_from(total).map_err(|_| {
+                XylemError::SerializationError(format!("asset amount overflow: {}", s))
+            })?
+        };
 
         Ok(AssetAmount {
-            value,
-            symbol: parts[1].to_string(),
+            amount,
+            precision,
+            symbol: symbol.to_string(),
         })
     }
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, XylemError> {
-        let precision = match self.symbol.as_str() {
-            "HIVE" | "STEEM" => 3,
-            "HBD" | "SBD" => 3,
-            "VESTS" => 6,
-            _ => {
-                return Err(XylemError::SerializationError(format!(
-                    "unknown asset symbol: {}",
-                    self.symbol
-                )))
-            }
-        };
+    /// Convert to an approximate `f64` value (lossy above 2^53 base units).
+    pub fn to_f64(&self) -> f64 {
+        self.amount as f64 / 10f64.powi(self.precision as i32)
+    }
 
-        // Convert amount to satoshis
-        let satoshis = (self.value * 10f64.powi(precision as i32)).round() as i64;
+    pub fn to_bytes(&self) -> Result<Vec<u8>, XylemError> {
+        let expected = Self::expected_precision(&self.symbol)?;
+        if self.precision != expected {
+            return Err(XylemError::SerializationError(format!(
+                "invalid precision {} for {} (expected {})",
+                self.precision, self.symbol, expected
+            )));
+        }
 
         // legacy wire symbols for signing
         let wire_symbol = match self.symbol.as_str() {
@@ -141,11 +219,11 @@ impl AssetAmount {
             ));
         }
 
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(16);
         // Write satoshis as little-endian i64
-        buf.extend_from_slice(&satoshis.to_le_bytes());
+        buf.extend_from_slice(&self.amount.to_le_bytes());
         // Write precision as u8
-        buf.push(precision);
+        buf.push(self.precision);
 
         // Write symbol padded to 7 bytes
         let symbol_bytes = wire_symbol.as_bytes();
@@ -161,7 +239,7 @@ impl AssetAmount {
                 "unexpected end reading asset amount".to_string(),
             ));
         }
-        let satoshis = i64::from_le_bytes([
+        let amount = i64::from_le_bytes([
             bytes[*pos],
             bytes[*pos + 1],
             bytes[*pos + 2],
@@ -173,6 +251,12 @@ impl AssetAmount {
         ]);
         *pos += 8;
         let precision = bytes[*pos];
+        if precision > 18 {
+            return Err(XylemError::SerializationError(format!(
+                "invalid asset precision: {}",
+                precision
+            )));
+        }
         *pos += 1;
         let symbol_bytes = &bytes[*pos..*pos + 7];
         *pos += 7;
@@ -185,9 +269,9 @@ impl AssetAmount {
             "SBD" => "HBD",
             other => other,
         };
-        let value = satoshis as f64 / 10f64.powi(precision as i32);
         Ok(AssetAmount {
-            value,
+            amount,
+            precision,
             symbol: display_symbol.to_string(),
         })
     }
@@ -195,13 +279,23 @@ impl AssetAmount {
 
 impl fmt::Display for AssetAmount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let precision = match self.symbol.as_str() {
-            "HIVE" | "STEEM" => 3,
-            "HBD" | "SBD" => 3,
-            "VESTS" => 6,
-            _ => 3,
-        };
-        write!(f, "{:.*} {}", precision, self.value, self.symbol)
+        let sign = if self.amount < 0 { "-" } else { "" };
+        let abs = self.amount.unsigned_abs();
+        if self.precision == 0 {
+            return write!(f, "{}{} {}", sign, abs, self.symbol);
+        }
+        let scale = 10u128.pow(self.precision as u32);
+        let whole = (abs as u128) / scale;
+        let frac = (abs as u128) % scale;
+        write!(
+            f,
+            "{}{}.{:0width$} {}",
+            sign,
+            whole,
+            frac,
+            self.symbol,
+            width = self.precision as usize
+        )
     }
 }
 
@@ -1012,5 +1106,35 @@ mod tests {
 
         let now = HiveTime::now_utc();
         assert!(now.unix_timestamp() > 1_700_000_000);
+    }
+
+    #[test]
+    fn test_asset_amount_high_precision_above_f64_mantissa() {
+        // 2^53 + 1 micro-VESTS: f64 would round 9007199254740993 to 9007199254740992
+        let exact = AssetAmount::parse("9007199254.740993 VESTS").unwrap();
+        assert_eq!(exact.amount, 9_007_199_254_740_993);
+        assert_eq!(exact.precision, 6);
+        assert_eq!(exact.to_string(), "9007199254.740993 VESTS");
+
+        let bytes = exact.to_bytes().unwrap();
+        let mut pos = 0;
+        let decoded = AssetAmount::from_bytes(&bytes, &mut pos).unwrap();
+        assert_eq!(decoded, exact);
+        assert_eq!(decoded.to_string(), "9007199254.740993 VESTS");
+
+        // i64::MAX exact roundtrip
+        let max = AssetAmount::parse("9223372036854.775807 VESTS").unwrap();
+        assert_eq!(max.amount, i64::MAX);
+        assert_eq!(max.to_string(), "9223372036854.775807 VESTS");
+
+        // Negative asset
+        let neg = AssetAmount::parse("-0.050 HIVE").unwrap();
+        assert_eq!(neg.amount, -50);
+        assert_eq!(neg.to_string(), "-0.050 HIVE");
+
+        // Reject excess decimal places instead of silently rounding
+        assert!(AssetAmount::parse("1.0001 HIVE").is_err());
+        // Reject overflow above i64::MAX
+        assert!(AssetAmount::parse("9223372036854.775808 VESTS").is_err());
     }
 }
