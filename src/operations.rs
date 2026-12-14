@@ -47,12 +47,14 @@ pub fn serialize_string(buf: &mut Vec<u8>, s: &str) {
 
 /// Helper to deserialize a string with a varint length prefix
 pub fn deserialize_string(bytes: &[u8], pos: &mut usize) -> Result<String, XylemError> {
-    let len = deserialize_varint(bytes, pos)? as usize;
-    if *pos + len > bytes.len() {
+    let len_u64 = deserialize_varint(bytes, pos)?;
+    let remaining = (bytes.len() - *pos) as u64;
+    if len_u64 > remaining {
         return Err(XylemError::SerializationError(
             "unexpected end of input reading string".to_string(),
         ));
     }
+    let len = len_u64 as usize;
     let s = std::str::from_utf8(&bytes[*pos..*pos + len])
         .map_err(|e| XylemError::SerializationError(format!("invalid UTF-8: {}", e)))?;
     *pos += len;
@@ -69,8 +71,15 @@ pub fn serialize_string_array(buf: &mut Vec<u8>, arr: &[String]) {
 
 /// Helper to deserialize a list of strings with a varint length prefix
 pub fn deserialize_string_array(bytes: &[u8], pos: &mut usize) -> Result<Vec<String>, XylemError> {
-    let len = deserialize_varint(bytes, pos)? as usize;
-    let mut result = Vec::with_capacity(len);
+    let len_u64 = deserialize_varint(bytes, pos)?;
+    let remaining = (bytes.len() - *pos) as u64;
+    if len_u64 > remaining {
+        return Err(XylemError::SerializationError(
+            "unexpected end of input reading string array".to_string(),
+        ));
+    }
+    let len = len_u64 as usize;
+    let mut result = Vec::with_capacity(len.min(64));
     for _ in 0..len {
         result.push(deserialize_string(bytes, pos)?);
     }
@@ -1166,8 +1175,10 @@ mod tests {
         let bytes = asset.to_bytes().unwrap();
         let mut pos = 0;
         let restored = AssetAmount::from_bytes(&bytes, &mut pos).unwrap();
-        assert_eq!(restored.value, 1.0);
+        assert_eq!(restored.amount, 1000);
+        assert_eq!(restored.precision, 3);
         assert_eq!(restored.symbol, "HIVE");
+        assert_eq!(restored.to_string(), "1.000 HIVE");
     }
 
     #[test]
@@ -1176,8 +1187,10 @@ mod tests {
         let bytes = asset.to_bytes().unwrap();
         let mut pos = 0;
         let restored = AssetAmount::from_bytes(&bytes, &mut pos).unwrap();
-        assert_eq!(restored.value, 25.5);
+        assert_eq!(restored.amount, 25_500);
+        assert_eq!(restored.precision, 3);
         assert_eq!(restored.symbol, "HBD");
+        assert_eq!(restored.to_string(), "25.500 HBD");
     }
 
     #[test]
@@ -1186,8 +1199,10 @@ mod tests {
         let bytes = asset.to_bytes().unwrap();
         let mut pos = 0;
         let restored = AssetAmount::from_bytes(&bytes, &mut pos).unwrap();
-        assert_eq!(restored.value, 1000.123456);
+        assert_eq!(restored.amount, 1_000_123_456);
+        assert_eq!(restored.precision, 6);
         assert_eq!(restored.symbol, "VESTS");
+        assert_eq!(restored.to_string(), "1000.123456 VESTS");
     }
 
     #[test]
@@ -1209,7 +1224,8 @@ mod tests {
 
         let mut pos = 0;
         let restored = AssetAmount::from_bytes(&bytes, &mut pos).unwrap();
-        assert_eq!(restored.value, 1.0);
+        assert_eq!(restored.amount, 1000);
+        assert_eq!(restored.precision, 3);
         assert_eq!(restored.symbol, "HIVE"); // mapped back to HIVE
     }
 
@@ -1222,7 +1238,8 @@ mod tests {
 
         let mut pos = 0;
         let restored = AssetAmount::from_bytes(&bytes, &mut pos).unwrap();
-        assert_eq!(restored.value, 5.0);
+        assert_eq!(restored.amount, 5000);
+        assert_eq!(restored.precision, 3);
         assert_eq!(restored.symbol, "HBD");
     }
 
@@ -1363,5 +1380,13 @@ mod tests {
         assert_eq!(op_id, 20);
         let err = deserialize_op(op_id, &bytes, &mut pos).unwrap_err();
         assert!(err.to_string().contains("invalid auto_vest boolean byte"));
+    }
+
+    #[test]
+    fn test_deserialize_string_array_rejects_huge_count() {
+        let bytes = serialize_varint(u32::MAX as u64);
+        let mut pos = 0;
+        let result = deserialize_string_array(&bytes, &mut pos);
+        assert!(result.is_err());
     }
 }

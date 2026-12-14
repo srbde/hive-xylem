@@ -159,13 +159,13 @@ impl Client {
             XylemError::SerializationError(format!("failed to parse total_vesting_shares: {}", err))
         })?;
 
-        if shares.value == 0.0 {
+        if shares.amount == 0 {
             return Err(XylemError::SerializationError(
                 "total_vesting_shares is zero".to_string(),
             ));
         }
 
-        Ok(vests * (fund.value / shares.value))
+        Ok(vests * (fund.to_f64() / shares.to_f64()))
     }
 
     /// Retrieve account data.
