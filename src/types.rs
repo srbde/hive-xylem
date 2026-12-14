@@ -181,6 +181,37 @@ where
     }
 }
 
+// Deserialize u64 supporting both JSON integers and stringified integers (e.g. to_withdraw/withdrawn on Hive mainnet)
+fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: serde_json::Value = Deserialize::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Number(num) => num
+            .as_u64()
+            .ok_or_else(|| de::Error::custom("invalid u64 number")),
+        serde_json::Value::String(s) => s.parse::<u64>().map_err(de::Error::custom),
+        _ => Err(de::Error::custom("expected u64 or string")),
+    }
+}
+
+// Deserialize virtual_op supporting both bool (mock/legacy) and integer (HF26+ hived)
+fn deserialize_bool_or_int<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: serde_json::Value = Deserialize::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Bool(b) => Ok(b),
+        serde_json::Value::Number(num) => num
+            .as_u64()
+            .map(|n| n != 0)
+            .ok_or_else(|| de::Error::custom("invalid integer for bool")),
+        _ => Err(de::Error::custom("expected bool or integer")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountData {
     pub name: String,
@@ -195,6 +226,22 @@ pub struct AccountData {
     pub active: Authority,
     pub posting: Authority,
     pub memo_key: String,
+    #[serde(default)]
+    pub recovery_account: String,
+    #[serde(default)]
+    pub savings_balance: String,
+    #[serde(default)]
+    pub savings_hbd_balance: String,
+    #[serde(default)]
+    pub savings_withdraw_requests: u8,
+    #[serde(default, deserialize_with = "deserialize_u64_or_string")]
+    pub to_withdraw: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_or_string")]
+    pub withdrawn: u64,
+    #[serde(default)]
+    pub vesting_withdraw_rate: String,
+    #[serde(default)]
+    pub next_vesting_withdrawal: Option<HiveTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +382,29 @@ pub struct VestingDelegation {
     pub delegatee: String,
     pub vesting_shares: String,
     pub min_delegation_time: HiveTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WithdrawRoute {
+    #[serde(default)]
+    pub id: u64,
+    pub from_account: String,
+    pub to_account: String,
+    pub percent: u16,
+    pub auto_vest: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavingsWithdraw {
+    #[serde(default)]
+    pub id: u64,
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub memo: String,
+    pub request_id: u32,
+    pub amount: String,
+    pub complete: HiveTime,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -501,6 +571,7 @@ pub struct AppliedOperation {
     pub block: u32,
     pub trx_in_block: u32,
     pub op_in_trx: u32,
+    #[serde(deserialize_with = "deserialize_bool_or_int")]
     pub virtual_op: bool,
     pub op: OperationTuple,
 }
@@ -743,5 +814,120 @@ mod tests {
         assert_eq!(acc.active.weight_threshold, 2);
         assert_eq!(acc.active.account_auths.get("bob"), Some(&1));
         assert_eq!(acc.posting.weight_threshold, 1);
+        // Defaults when omitted (minimal mock RPC)
+        assert_eq!(acc.recovery_account, "");
+        assert_eq!(acc.savings_balance, "");
+        assert_eq!(acc.savings_hbd_balance, "");
+        assert_eq!(acc.savings_withdraw_requests, 0);
+        assert_eq!(acc.to_withdraw, 0);
+        assert_eq!(acc.withdrawn, 0);
+        assert_eq!(acc.vesting_withdraw_rate, "");
+        assert_eq!(acc.next_vesting_withdrawal, None);
+    }
+
+    #[test]
+    fn test_account_data_custody_fields_mainnet_and_numeric() {
+        // Real Hive mainnet format: stringified large u64 for to_withdraw/withdrawn
+        let mainnet_json = json!({
+            "name": "coldvault",
+            "voting_power": 10000.0,
+            "voting_manabar": {
+                "current_mana": "1000000",
+                "last_update_time": 1718888888
+            },
+            "last_vote_time": "2026-06-09T12:00:00",
+            "balance": "10.000 HIVE",
+            "hbd_balance": "5.000 HBD",
+            "vesting_shares": "500000.000000 VESTS",
+            "created": "2024-01-01T00:00:00",
+            "owner": {"weight_threshold": 1, "account_auths": [], "key_auths": []},
+            "active": {"weight_threshold": 1, "account_auths": [], "key_auths": []},
+            "posting": {"weight_threshold": 1, "account_auths": [], "key_auths": []},
+            "memo_key": "STM5memokey",
+            "recovery_account": "cambium-recovery",
+            "savings_balance": "0.000 HIVE",
+            "savings_hbd_balance": "100.000 HBD",
+            "savings_withdraw_requests": 2,
+            "to_withdraw": "123456789000",
+            "withdrawn": "9876543210",
+            "vesting_withdraw_rate": "9496.676076 VESTS",
+            "next_vesting_withdrawal": "2026-06-16T12:00:00"
+        });
+        let acc: AccountData = serde_json::from_value(mainnet_json).unwrap();
+        assert_eq!(acc.recovery_account, "cambium-recovery");
+        assert_eq!(acc.savings_balance, "0.000 HIVE");
+        assert_eq!(acc.savings_hbd_balance, "100.000 HBD");
+        assert_eq!(acc.savings_withdraw_requests, 2);
+        assert_eq!(acc.to_withdraw, 123_456_789_000);
+        assert_eq!(acc.withdrawn, 9_876_543_210);
+        assert_eq!(acc.vesting_withdraw_rate, "9496.676076 VESTS");
+        assert!(acc.next_vesting_withdrawal.is_some());
+
+        // Hoverfly / numeric 0 format
+        let numeric_json = json!({
+            "name": "coldvault",
+            "voting_power": 10000.0,
+            "voting_manabar": {
+                "current_mana": 0,
+                "last_update_time": 1718888888
+            },
+            "last_vote_time": "2026-06-09T12:00:00",
+            "balance": "0.000 HIVE",
+            "hbd_balance": "0.000 HBD",
+            "vesting_shares": "0.000000 VESTS",
+            "created": "2024-01-01T00:00:00",
+            "owner": {"weight_threshold": 1, "account_auths": [], "key_auths": []},
+            "active": {"weight_threshold": 1, "account_auths": [], "key_auths": []},
+            "posting": {"weight_threshold": 1, "account_auths": [], "key_auths": []},
+            "memo_key": "STM5memokey",
+            "recovery_account": "steem",
+            "savings_balance": "0.000 HIVE",
+            "savings_hbd_balance": "0.000 HBD",
+            "savings_withdraw_requests": 0,
+            "to_withdraw": 0,
+            "withdrawn": 0,
+            "vesting_withdraw_rate": "0.000000 VESTS",
+            "next_vesting_withdrawal": null
+        });
+        let acc_num: AccountData = serde_json::from_value(numeric_json).unwrap();
+        assert_eq!(acc_num.to_withdraw, 0);
+        assert_eq!(acc_num.withdrawn, 0);
+        assert_eq!(acc_num.next_vesting_withdrawal, None);
+    }
+
+    #[test]
+    fn test_applied_operation_virtual_op_bool_and_int() {
+        let with_bool = json!({
+            "trx_id": "0000000000000000000000000000000000000000",
+            "block": 100,
+            "trx_in_block": 0,
+            "op_in_trx": 1,
+            "virtual_op": true,
+            "op": ["fill_vesting_withdraw", {"from_account": "coldvault", "to_account": "hotwallet"}]
+        });
+        let op_bool: AppliedOperation = serde_json::from_value(with_bool).unwrap();
+        assert!(op_bool.virtual_op);
+
+        let with_int = json!({
+            "trx_id": "0000000000000000000000000000000000000000",
+            "block": 100,
+            "trx_in_block": 4294967295u32,
+            "op_in_trx": 1,
+            "virtual_op": 1,
+            "op": ["fill_transfer_from_savings", {"from": "coldvault", "to": "hotwallet"}]
+        });
+        let op_int: AppliedOperation = serde_json::from_value(with_int).unwrap();
+        assert!(op_int.virtual_op);
+
+        let with_zero = json!({
+            "trx_id": "abc",
+            "block": 100,
+            "trx_in_block": 0,
+            "op_in_trx": 0,
+            "virtual_op": 0,
+            "op": ["transfer", {"from": "a", "to": "b", "amount": "1.000 HIVE"}]
+        });
+        let op_zero: AppliedOperation = serde_json::from_value(with_zero).unwrap();
+        assert!(!op_zero.virtual_op);
     }
 }

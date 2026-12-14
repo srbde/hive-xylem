@@ -87,7 +87,13 @@ pub fn deserialize_op(
         0 => Vote::from_bytes(bytes, pos),
         1 => Comment::from_bytes(bytes, pos),
         2 => Transfer::from_bytes(bytes, pos),
+        3 => TransferToVesting::from_bytes(bytes, pos),
+        4 => WithdrawVesting::from_bytes(bytes, pos),
         18 => CustomJson::from_bytes(bytes, pos),
+        20 => SetWithdrawVestingRoute::from_bytes(bytes, pos),
+        32 => TransferToSavings::from_bytes(bytes, pos),
+        33 => TransferFromSavings::from_bytes(bytes, pos),
+        34 => CancelTransferFromSavings::from_bytes(bytes, pos),
         _ => Err(XylemError::SerializationError(format!(
             "unsupported operation ID: {}",
             op_id
@@ -560,6 +566,17 @@ impl Operation for TransferToVesting {
         buf.extend_from_slice(&asset.to_bytes()?);
         Ok(buf)
     }
+
+    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<dyn Operation>, XylemError> {
+        let from = deserialize_string(bytes, pos)?;
+        let to = deserialize_string(bytes, pos)?;
+        let asset = AssetAmount::from_bytes(bytes, pos)?;
+        Ok(Box::new(TransferToVesting {
+            from,
+            to,
+            amount: asset.to_string(),
+        }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +603,232 @@ impl Operation for WithdrawVesting {
         let asset = AssetAmount::parse(&self.vesting_shares)?;
         buf.extend_from_slice(&asset.to_bytes()?);
         Ok(buf)
+    }
+
+    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<dyn Operation>, XylemError> {
+        let account = deserialize_string(bytes, pos)?;
+        let asset = AssetAmount::from_bytes(bytes, pos)?;
+        Ok(Box::new(WithdrawVesting {
+            account,
+            vesting_shares: asset.to_string(),
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SetWithdrawVestingRoute {
+    pub from_account: String,
+    pub to_account: String,
+    pub percent: u16,
+    pub auto_vest: bool,
+}
+
+impl Operation for SetWithdrawVestingRoute {
+    fn to_dict(&self) -> (String, Value) {
+        (
+            "set_withdraw_vesting_route".to_string(),
+            json!({
+                "from_account": self.from_account,
+                "to_account": self.to_account,
+                "percent": self.percent,
+                "auto_vest": self.auto_vest
+            }),
+        )
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, XylemError> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&serialize_varint(20)); // ID 20
+        serialize_string(&mut buf, &self.from_account);
+        serialize_string(&mut buf, &self.to_account);
+        buf.extend_from_slice(&self.percent.to_le_bytes());
+        buf.push(if self.auto_vest { 1 } else { 0 });
+        Ok(buf)
+    }
+
+    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<dyn Operation>, XylemError> {
+        let from_account = deserialize_string(bytes, pos)?;
+        let to_account = deserialize_string(bytes, pos)?;
+        if *pos + 2 > bytes.len() {
+            return Err(XylemError::SerializationError(
+                "unexpected end reading set_withdraw_vesting_route percent".to_string(),
+            ));
+        }
+        let percent = u16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]);
+        *pos += 2;
+        if *pos >= bytes.len() {
+            return Err(XylemError::SerializationError(
+                "unexpected end reading set_withdraw_vesting_route auto_vest".to_string(),
+            ));
+        }
+        let auto_vest = match bytes[*pos] {
+            0 => false,
+            1 => true,
+            invalid => {
+                return Err(XylemError::SerializationError(format!(
+                    "invalid auto_vest boolean byte: {}",
+                    invalid
+                )))
+            }
+        };
+        *pos += 1;
+        Ok(Box::new(SetWithdrawVestingRoute {
+            from_account,
+            to_account,
+            percent,
+            auto_vest,
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferToSavings {
+    pub from: String,
+    pub to: String,
+    pub amount: String,
+    pub memo: String,
+}
+
+impl Operation for TransferToSavings {
+    fn to_dict(&self) -> (String, Value) {
+        (
+            "transfer_to_savings".to_string(),
+            json!({
+                "from": self.from,
+                "to": self.to,
+                "amount": self.amount,
+                "memo": self.memo
+            }),
+        )
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, XylemError> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&serialize_varint(32)); // ID 32
+        serialize_string(&mut buf, &self.from);
+        serialize_string(&mut buf, &self.to);
+        let asset = AssetAmount::parse(&self.amount)?;
+        buf.extend_from_slice(&asset.to_bytes()?);
+        serialize_string(&mut buf, &self.memo);
+        Ok(buf)
+    }
+
+    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<dyn Operation>, XylemError> {
+        let from = deserialize_string(bytes, pos)?;
+        let to = deserialize_string(bytes, pos)?;
+        let asset = AssetAmount::from_bytes(bytes, pos)?;
+        let memo = deserialize_string(bytes, pos)?;
+        Ok(Box::new(TransferToSavings {
+            from,
+            to,
+            amount: asset.to_string(),
+            memo,
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferFromSavings {
+    pub from: String,
+    pub request_id: u32,
+    pub to: String,
+    pub amount: String,
+    pub memo: String,
+}
+
+impl Operation for TransferFromSavings {
+    fn to_dict(&self) -> (String, Value) {
+        (
+            "transfer_from_savings".to_string(),
+            json!({
+                "from": self.from,
+                "request_id": self.request_id,
+                "to": self.to,
+                "amount": self.amount,
+                "memo": self.memo
+            }),
+        )
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, XylemError> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&serialize_varint(33)); // ID 33
+        serialize_string(&mut buf, &self.from);
+        buf.extend_from_slice(&self.request_id.to_le_bytes());
+        serialize_string(&mut buf, &self.to);
+        let asset = AssetAmount::parse(&self.amount)?;
+        buf.extend_from_slice(&asset.to_bytes()?);
+        serialize_string(&mut buf, &self.memo);
+        Ok(buf)
+    }
+
+    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<dyn Operation>, XylemError> {
+        let from = deserialize_string(bytes, pos)?;
+        if *pos + 4 > bytes.len() {
+            return Err(XylemError::SerializationError(
+                "unexpected end reading transfer_from_savings request_id".to_string(),
+            ));
+        }
+        let request_id = u32::from_le_bytes([
+            bytes[*pos],
+            bytes[*pos + 1],
+            bytes[*pos + 2],
+            bytes[*pos + 3],
+        ]);
+        *pos += 4;
+        let to = deserialize_string(bytes, pos)?;
+        let asset = AssetAmount::from_bytes(bytes, pos)?;
+        let memo = deserialize_string(bytes, pos)?;
+        Ok(Box::new(TransferFromSavings {
+            from,
+            request_id,
+            to,
+            amount: asset.to_string(),
+            memo,
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CancelTransferFromSavings {
+    pub from: String,
+    pub request_id: u32,
+}
+
+impl Operation for CancelTransferFromSavings {
+    fn to_dict(&self) -> (String, Value) {
+        (
+            "cancel_transfer_from_savings".to_string(),
+            json!({
+                "from": self.from,
+                "request_id": self.request_id
+            }),
+        )
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, XylemError> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&serialize_varint(34)); // ID 34
+        serialize_string(&mut buf, &self.from);
+        buf.extend_from_slice(&self.request_id.to_le_bytes());
+        Ok(buf)
+    }
+
+    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<dyn Operation>, XylemError> {
+        let from = deserialize_string(bytes, pos)?;
+        if *pos + 4 > bytes.len() {
+            return Err(XylemError::SerializationError(
+                "unexpected end reading cancel_transfer_from_savings request_id".to_string(),
+            ));
+        }
+        let request_id = u32::from_le_bytes([
+            bytes[*pos],
+            bytes[*pos + 1],
+            bytes[*pos + 2],
+            bytes[*pos + 3],
+        ]);
+        *pos += 4;
+        Ok(Box::new(CancelTransferFromSavings { from, request_id }))
     }
 }
 
@@ -1101,5 +1344,24 @@ mod tests {
         };
         let bytes = op.to_bytes().unwrap();
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn test_set_withdraw_vesting_route_rejects_non_canonical_auto_vest() {
+        let op = SetWithdrawVestingRoute {
+            from_account: "coldvault".to_string(),
+            to_account: "hotwallet".to_string(),
+            percent: 10000,
+            auto_vest: true,
+        };
+        let mut bytes = op.to_bytes().unwrap();
+        // Last byte is auto_vest; set it to 2 (non-canonical)
+        *bytes.last_mut().unwrap() = 2;
+
+        let mut pos = 0;
+        let op_id = deserialize_varint(&bytes, &mut pos).unwrap();
+        assert_eq!(op_id, 20);
+        let err = deserialize_op(op_id, &bytes, &mut pos).unwrap_err();
+        assert!(err.to_string().contains("invalid auto_vest boolean byte"));
     }
 }

@@ -476,4 +476,89 @@ mod tests {
         assert_eq!(ops[0][1]["voter"], "longvotername123");
         assert_eq!(ops[0][1]["weight"], -10000);
     }
+
+    #[test]
+    fn test_custody_and_staking_ops_roundtrip() {
+        use crate::operations::{
+            CancelTransferFromSavings, SetWithdrawVestingRoute, TransferFromSavings,
+            TransferToSavings, TransferToVesting, WithdrawVesting,
+        };
+
+        let dt = NaiveDateTime::parse_from_str("2026-06-15T12:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let mut tx = Transaction::new(4321, 987654321, HiveTime(dt));
+
+        tx.append_op(Box::new(TransferToVesting {
+            from: "hotwallet".to_string(),
+            to: "coldvault".to_string(),
+            amount: "125.500 HIVE".to_string(),
+        }));
+        tx.append_op(Box::new(WithdrawVesting {
+            account: "coldvault".to_string(),
+            vesting_shares: "500000.123456 VESTS".to_string(),
+        }));
+        tx.append_op(Box::new(SetWithdrawVestingRoute {
+            from_account: "coldvault".to_string(),
+            to_account: "hotwallet".to_string(),
+            percent: 10000,
+            auto_vest: false,
+        }));
+        tx.append_op(Box::new(TransferToSavings {
+            from: "hotwallet".to_string(),
+            to: "coldvault".to_string(),
+            amount: "250.750 HBD".to_string(),
+            memo: "rebalance-in".to_string(),
+        }));
+        tx.append_op(Box::new(TransferFromSavings {
+            from: "coldvault".to_string(),
+            request_id: 42,
+            to: "hotwallet".to_string(),
+            amount: "100.000 HBD".to_string(),
+            memo: "tranche-1".to_string(),
+        }));
+        tx.append_op(Box::new(CancelTransferFromSavings {
+            from: "coldvault".to_string(),
+            request_id: 42,
+        }));
+
+        let bytes = tx.to_bytes().unwrap();
+        let tx2 = Transaction::from_bytes(&bytes).unwrap();
+        let bytes2 = tx2.to_bytes().unwrap();
+        assert_eq!(bytes, bytes2);
+
+        let dict = tx2.to_dict();
+        let ops = dict["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 6);
+
+        assert_eq!(ops[0][0], "transfer_to_vesting");
+        assert_eq!(ops[0][1]["from"], "hotwallet");
+        assert_eq!(ops[0][1]["to"], "coldvault");
+        assert_eq!(ops[0][1]["amount"], "125.500 HIVE");
+
+        assert_eq!(ops[1][0], "withdraw_vesting");
+        assert_eq!(ops[1][1]["account"], "coldvault");
+        assert_eq!(ops[1][1]["vesting_shares"], "500000.123456 VESTS");
+
+        assert_eq!(ops[2][0], "set_withdraw_vesting_route");
+        assert_eq!(ops[2][1]["from_account"], "coldvault");
+        assert_eq!(ops[2][1]["to_account"], "hotwallet");
+        assert_eq!(ops[2][1]["percent"], 10000);
+        assert_eq!(ops[2][1]["auto_vest"], false);
+
+        assert_eq!(ops[3][0], "transfer_to_savings");
+        assert_eq!(ops[3][1]["from"], "hotwallet");
+        assert_eq!(ops[3][1]["to"], "coldvault");
+        assert_eq!(ops[3][1]["amount"], "250.750 HBD");
+        assert_eq!(ops[3][1]["memo"], "rebalance-in");
+
+        assert_eq!(ops[4][0], "transfer_from_savings");
+        assert_eq!(ops[4][1]["from"], "coldvault");
+        assert_eq!(ops[4][1]["request_id"], 42);
+        assert_eq!(ops[4][1]["to"], "hotwallet");
+        assert_eq!(ops[4][1]["amount"], "100.000 HBD");
+        assert_eq!(ops[4][1]["memo"], "tranche-1");
+
+        assert_eq!(ops[5][0], "cancel_transfer_from_savings");
+        assert_eq!(ops[5][1]["from"], "coldvault");
+        assert_eq!(ops[5][1]["request_id"], 42);
+    }
 }
