@@ -2,7 +2,8 @@ use crate::errors::XylemError;
 use crate::transaction::Transaction;
 use crate::types::{
     AccountData, AppliedOperation, AssetAmount, Block, BlockHeader, ChainProperties,
-    DynamicGlobalProperties, HistoryItem, Price, RCInfo, StreamingMode, VestingDelegation,
+    DynamicGlobalProperties, HistoryItem, Price, RCInfo, SavingsWithdraw, StreamingMode,
+    VestingDelegation, WithdrawRoute,
 };
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -287,6 +288,39 @@ impl Client {
             .await?;
         let delegations: Vec<VestingDelegation> = serde_json::from_value(resp)?;
         Ok(delegations)
+    }
+
+    /// Retrieve withdraw vesting routes for an account (`route_type`: `"outgoing"`, `"incoming"`, or `"all"`).
+    pub async fn get_withdraw_routes(
+        &self,
+        account: &str,
+        route_type: &str,
+    ) -> Result<Vec<WithdrawRoute>, XylemError> {
+        let resp = self
+            .call(
+                "condenser_api",
+                "get_withdraw_routes",
+                serde_json::json!([account, route_type]),
+            )
+            .await?;
+        let routes: Vec<WithdrawRoute> = serde_json::from_value(resp)?;
+        Ok(routes)
+    }
+
+    /// Retrieve pending savings withdrawals initiated from an account.
+    pub async fn get_savings_withdraw_from(
+        &self,
+        account: &str,
+    ) -> Result<Vec<SavingsWithdraw>, XylemError> {
+        let resp = self
+            .call(
+                "condenser_api",
+                "get_savings_withdraw_from",
+                serde_json::json!([account]),
+            )
+            .await?;
+        let withdrawals: Vec<SavingsWithdraw> = serde_json::from_value(resp)?;
+        Ok(withdrawals)
     }
 
     /// Retrieve block header for block_num.
@@ -928,5 +962,125 @@ mod tests {
         assert!(err_too_large
             .to_string()
             .contains("block range count cannot exceed 1000"));
+    }
+
+    #[tokio::test]
+    async fn test_get_ops_in_block_virtual_ops() {
+        let response_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": [
+                {
+                    "trx_id": "0000000000000000000000000000000000000000",
+                    "block": 90000000,
+                    "trx_in_block": 4294967295u32,
+                    "op_in_trx": 1,
+                    "virtual_op": 1,
+                    "timestamp": "2026-06-15T12:00:00",
+                    "op": [
+                        "fill_vesting_withdraw",
+                        {
+                            "from_account": "coldvault",
+                            "to_account": "hotwallet",
+                            "withdrawn": "1000.000000 VESTS",
+                            "deposited": "0.500 HIVE"
+                        }
+                    ]
+                },
+                {
+                    "trx_id": "0000000000000000000000000000000000000000",
+                    "block": 90000000,
+                    "trx_in_block": 4294967295u32,
+                    "op_in_trx": 2,
+                    "virtual_op": true,
+                    "op": [
+                        "fill_transfer_from_savings",
+                        {
+                            "from": "coldvault",
+                            "to": "hotwallet",
+                            "amount": "100.000 HBD",
+                            "request_id": 7,
+                            "memo": "tranche"
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let url = spawn_single_response_server(response_body).await;
+        let client = Client::new(vec![url], 2);
+
+        let ops = client.get_ops_in_block(90_000_000, true).await.unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops[0].virtual_op);
+        assert_eq!(ops[0].op.0, "fill_vesting_withdraw");
+        assert!(ops[1].virtual_op);
+        assert_eq!(ops[1].op.0, "fill_transfer_from_savings");
+    }
+
+    #[tokio::test]
+    async fn test_get_withdraw_routes() {
+        let response_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": [
+                {
+                    "id": 42,
+                    "from_account": "coldvault",
+                    "to_account": "hotwallet",
+                    "percent": 10000,
+                    "auto_vest": false
+                }
+            ]
+        })
+        .to_string();
+        let url = spawn_single_response_server(response_body).await;
+        let client = Client::new(vec![url], 2);
+
+        let routes = client
+            .get_withdraw_routes("coldvault", "outgoing")
+            .await
+            .unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].id, 42);
+        assert_eq!(routes[0].from_account, "coldvault");
+        assert_eq!(routes[0].to_account, "hotwallet");
+        assert_eq!(routes[0].percent, 10000);
+        assert!(!routes[0].auto_vest);
+    }
+
+    #[tokio::test]
+    async fn test_get_savings_withdraw_from() {
+        let response_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": [
+                {
+                    "id": 99,
+                    "from": "coldvault",
+                    "to": "hotwallet",
+                    "memo": "tranche-1",
+                    "request_id": 7,
+                    "amount": "250.000 HBD",
+                    "complete": "2026-06-18T12:00:00"
+                }
+            ]
+        })
+        .to_string();
+        let url = spawn_single_response_server(response_body).await;
+        let client = Client::new(vec![url], 2);
+
+        let withdrawals = client.get_savings_withdraw_from("coldvault").await.unwrap();
+        assert_eq!(withdrawals.len(), 1);
+        assert_eq!(withdrawals[0].id, 99);
+        assert_eq!(withdrawals[0].from, "coldvault");
+        assert_eq!(withdrawals[0].to, "hotwallet");
+        assert_eq!(withdrawals[0].memo, "tranche-1");
+        assert_eq!(withdrawals[0].request_id, 7);
+        assert_eq!(withdrawals[0].amount, "250.000 HBD");
+        assert_eq!(
+            serde_json::to_value(withdrawals[0].complete).unwrap(),
+            json!("2026-06-18T12:00:00")
+        );
     }
 }

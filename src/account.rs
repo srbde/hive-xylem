@@ -233,7 +233,7 @@ impl Account {
             .map_err(|e| XylemError::HexError(format!("invalid head block ID: {}", e)))?;
         let ref_block_prefix = u32::from_le_bytes(prefix_bytes.try_into().unwrap());
 
-        let expiration = crate::types::HiveTime(props.time.0 + chrono::Duration::minutes(1));
+        let expiration = props.time.add_seconds(60)?;
         let mut tx = Transaction::new(ref_block_num, ref_block_prefix, expiration);
 
         let follow_op = Follow {
@@ -301,10 +301,8 @@ impl Account {
             if let Some(last_vote_time_str) =
                 self.data.get("last_vote_time").and_then(|v| v.as_str())
             {
-                if let Ok(t) =
-                    chrono::NaiveDateTime::parse_from_str(last_vote_time_str, "%Y-%m-%dT%H:%M:%S")
-                {
-                    last_update_time = t.and_utc().timestamp();
+                if let Ok(t) = crate::types::HiveTime::parse(last_vote_time_str) {
+                    last_update_time = t.unix_timestamp();
                 }
             }
         }

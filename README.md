@@ -83,7 +83,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 use hive_xylem::{Client, Transaction};
 use hive_xylem::operations::Transfer;
 use hive_xylem::types::HiveTime;
-use chrono::Utc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -98,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ref_block_prefix = u32::from_le_bytes(prefix_bytes.try_into().unwrap());
 
     // Create transaction set to expire in 1 minute
-    let expiration = HiveTime(Utc::now().naive_utc() + chrono::Duration::minutes(1));
+    let expiration = HiveTime::now_utc().add_seconds(60)?;
     let mut tx = Transaction::new(ref_block_num, ref_block_prefix, expiration);
 
     // Append a transfer operation
