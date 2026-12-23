@@ -23,7 +23,7 @@ sha2 = "0.10"
 ripemd = "0.1"
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "charset"] }
 tokio = { version = "1.38", features = ["full"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
