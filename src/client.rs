@@ -1457,7 +1457,9 @@ mod tests {
 
         let dup = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Duplicate transaction"}}).to_string();
         let (dishonest, _) = spawn_scripted_server(200, dup).await;
-        let client = Client::new(vec![dead_url, dishonest], 2);
+        // Allow enough time for Windows' ~2s loopback SYN-retry to return ECONNREFUSED
+        // rather than hitting the client request timeout first.
+        let client = Client::new(vec![dead_url, dishonest], 10);
         let err = client
             .broadcast_transaction_synchronous(&tx)
             .await

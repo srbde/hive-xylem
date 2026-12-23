@@ -12,11 +12,37 @@ use crate::http::{
     build_http_client, read_body_capped, validate_node_urls, BodyError, DEFAULT_MAX_RESPONSE_BYTES,
 };
 use futures::future::join_all;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Deserializer};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// `result` member of a JSON-RPC response: absent, or present (including an explicit `null`,
+/// which is a legitimate result for `Option` types).
+#[derive(Default)]
+enum MaybeRaw<'a> {
+    #[default]
+    Absent,
+    Present(&'a RawValue),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for MaybeRaw<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        <&'a RawValue>::deserialize(d).map(MaybeRaw::Present)
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    /// `null` counts as no error.
+    #[serde(default, borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    result: MaybeRaw<'a>,
+}
 
 /// How one node failed to give a usable answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,23 +312,18 @@ impl QuorumClient {
                 return Err((FailureKind::Transport, format!("body read error: {e}")))
             }
         };
-        let mut obj = match serde_json::from_slice::<Value>(&buf) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => {
-                return Err((
-                    FailureKind::Payload,
-                    "json decode error: expected JSON object".to_string(),
-                ))
-            }
-            Err(e) => return Err((FailureKind::Payload, format!("json decode error: {e}"))),
-        };
-        if let Some(err) = obj.get("error").filter(|e| !e.is_null()) {
-            return Err((FailureKind::Rpc, format!("rpc error {err}")));
+        // Decode straight from the body: the envelope only borrows `result`/`error` as raw text, so
+        // a large response never becomes a `serde_json::Value` tree (many times its byte size) and
+        // `R` may itself hold `Box<RawValue>` fields.
+        let env = serde_json::from_slice::<Envelope>(&buf)
+            .map_err(|e| (FailureKind::Payload, format!("json decode error: {e}")))?;
+        if let Some(err) = env.error {
+            return Err((FailureKind::Rpc, format!("rpc error {}", err.get())));
         }
-        let raw_result = obj
-            .remove("result")
-            .ok_or_else(|| (FailureKind::Rpc, "missing result field".to_string()))?;
-        serde_json::from_value::<R>(raw_result)
+        let MaybeRaw::Present(raw_result) = env.result else {
+            return Err((FailureKind::Rpc, "missing result field".to_string()));
+        };
+        serde_json::from_str::<R>(raw_result.get())
             .map_err(|e| (FailureKind::Payload, format!("json decode error: {e}")))
     }
 
@@ -777,5 +798,33 @@ mod tests {
             1,
             "cooled node was queried during first_wave"
         );
+    }
+
+    /// Types that need the raw response text (like `Box<RawValue>`) must decode through `collect`,
+    /// and the body must not be turned into a `serde_json::Value` tree first.
+    #[tokio::test]
+    async fn collect_decodes_raw_value_fields_directly_from_the_body() {
+        use serde::Deserialize;
+        use serde_json::value::RawValue;
+        #[derive(Deserialize)]
+        struct WithRaw {
+            ops: Vec<Box<RawValue>>,
+        }
+        // Literal text on purpose: `json!` would re-order keys and hide whether the raw text survived.
+        let body =
+            r#"{"jsonrpc":"2.0","id":1,"result":{"ops":[{"type":"x","n":1}, 2]}}"#.to_string();
+        let (a, _) = server(200, body).await;
+        let c = client(vec![a], 1);
+        let got = c
+            .collect::<WithRaw, Vec<String>, _, _>(
+                "m",
+                json!([]),
+                CollectOptions::default(),
+                |w| Ok(w.ops.iter().map(|r| r.get().to_string()).collect()),
+                |a| !a.is_empty(),
+            )
+            .await;
+        assert!(got.failures.is_empty(), "{:?}", got.failures);
+        assert_eq!(got.answers[0].value, vec![r#"{"type":"x","n":1}"#, "2"]);
     }
 }
