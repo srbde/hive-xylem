@@ -111,7 +111,7 @@ pub fn deserialize_op(
     }
 }
 
-pub trait Operation: std::fmt::Debug + Send {
+pub trait Operation: std::fmt::Debug + Send + Sync {
     /// Convert to JSON representation: (op_name, op_body)
     fn to_dict(&self) -> (String, Value);
     /// Serialize operation to binary bytes

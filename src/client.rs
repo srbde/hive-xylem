@@ -1509,4 +1509,15 @@ mod tests {
             .build()
             .is_ok());
     }
+
+    /// Futures must be `Send` so callers can `tokio::spawn` them on a multi-threaded runtime.
+    #[test]
+    fn broadcast_and_call_futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let client = Client::new(vec![], 1);
+        let tx = signed_test_tx();
+        assert_send(&client.broadcast_transaction_synchronous(&tx));
+        assert_send(&client.broadcast_transaction(&tx));
+        assert_send(&client.get_dynamic_global_properties());
+    }
 }
