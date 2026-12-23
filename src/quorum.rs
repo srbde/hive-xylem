@@ -72,6 +72,18 @@ pub struct NodeFailure {
     pub message: String,
 }
 
+impl fmt::Display for NodeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.url.is_empty() {
+            write!(f, "node {} ({:?}): {}", self.node, self.kind, self.message)
+        } else {
+            write!(f, "{} ({:?}): {}", self.url, self.kind, self.message)
+        }
+    }
+}
+
+impl std::error::Error for NodeFailure {}
+
 /// One decoded answer and the node (index into [`QuorumClient::nodes`]) that gave it.
 #[derive(Debug, Clone)]
 pub struct Answer<T> {
@@ -927,5 +939,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         let e = c.call_node::<Value>(7, "m", json!([])).await.unwrap_err();
         assert!(e.message.contains("no node with index 7"), "{}", e.message);
+        let boxed: Box<dyn std::error::Error> = Box::new(e);
+        assert!(boxed.to_string().contains("no node with index 7"));
     }
 }
