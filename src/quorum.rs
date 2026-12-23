@@ -198,8 +198,9 @@ impl QuorumClientBuilder {
             quorum: self.quorum,
             http,
             max_response_bytes: self.max_response_bytes,
-            rate_limit_cooldown_ms: self.rate_limit_cooldown.as_millis() as u64,
-            error_cooldown_ms: self.error_cooldown.as_millis() as u64,
+            rate_limit_cooldown_ms: u64::try_from(self.rate_limit_cooldown.as_millis())
+                .unwrap_or(u64::MAX),
+            error_cooldown_ms: u64::try_from(self.error_cooldown.as_millis()).unwrap_or(u64::MAX),
             all_ready_timeout: self.all_ready_timeout,
             cursor: AtomicUsize::new(0),
             started_at: Instant::now(),
@@ -285,18 +286,24 @@ impl QuorumClient {
                 return Err((FailureKind::Transport, format!("body read error: {e}")))
             }
         };
-        #[derive(serde::Deserialize)]
-        struct Envelope<T> {
-            result: Option<T>,
-            error: Option<Value>,
-        }
-        let env: Envelope<R> = serde_json::from_slice(&buf)
-            .map_err(|e| (FailureKind::Payload, format!("json decode error: {e}")))?;
-        if let Some(err) = env.error.filter(|e| !e.is_null()) {
+        let mut obj = match serde_json::from_slice::<Value>(&buf) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                return Err((
+                    FailureKind::Payload,
+                    "json decode error: expected JSON object".to_string(),
+                ))
+            }
+            Err(e) => return Err((FailureKind::Payload, format!("json decode error: {e}"))),
+        };
+        if let Some(err) = obj.get("error").filter(|e| !e.is_null()) {
             return Err((FailureKind::Rpc, format!("rpc error {err}")));
         }
-        env.result
-            .ok_or_else(|| (FailureKind::Rpc, "missing result field".to_string()))
+        let raw_result = obj
+            .remove("result")
+            .ok_or_else(|| (FailureKind::Rpc, "missing result field".to_string()))?;
+        serde_json::from_value::<R>(raw_result)
+            .map_err(|e| (FailureKind::Payload, format!("json decode error: {e}")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -380,8 +387,8 @@ impl QuorumClient {
 
         let mut start_pos = if opts.all_ready {
             ready_now
-        } else if opts.first_wave > 0 && ready.len() >= opts.first_wave {
-            opts.first_wave
+        } else if opts.first_wave > 0 {
+            opts.first_wave.min(ready_now)
         } else {
             0
         };
@@ -703,5 +710,72 @@ mod tests {
         assert_eq!(got.answers.len(), 2);
         assert!(got.failures.iter().any(|f| f.kind == FailureKind::Rejected));
         assert!(!got.saw_payload_failure);
+    }
+
+    #[tokio::test]
+    async fn null_result_is_valid_for_option_and_error_takes_precedence() {
+        let (null_node_1, _) = server(200, ok(Value::Null)).await;
+        let (null_node_2, _) = server(200, ok(Value::Null)).await;
+        let c = client(vec![null_node_1, null_node_2], 2);
+        let v: Option<u64> = c.call_quorum("get_block", json!([999_999])).await.unwrap();
+        assert_eq!(v, None);
+
+        // An error response with a mismatched result field must classify as Rpc, not Payload.
+        let err_with_result = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": "not-a-number",
+            "error": {"code": -32603, "message": "internal error"}
+        })
+        .to_string();
+        let (err_node, _) = server(200, err_with_result).await;
+        let c = client(vec![err_node], 1);
+        let got = c
+            .collect::<u64, u64, _, _>("m", json!([]), CollectOptions::default(), Ok, |a| {
+                !a.is_empty()
+            })
+            .await;
+        assert!(got.answers.is_empty());
+        assert!(!got.saw_payload_failure);
+        assert_eq!(got.failures.len(), 1);
+        assert_eq!(got.failures[0].kind, FailureKind::Rpc);
+    }
+
+    #[tokio::test]
+    async fn first_wave_does_not_hit_cooled_nodes_when_ready_nodes_suffice() {
+        let (bad, bad_hits) = server(500, String::new()).await;
+        let (good, _) = server(200, ok(json!(42))).await;
+        let c = client(vec![bad, good], 1);
+
+        // Round 1 puts `bad` into cooldown, then succeeds via `good`.
+        let got = c
+            .collect::<u64, u64, _, _>("m", json!([]), CollectOptions::default(), Ok, |a| {
+                !a.is_empty()
+            })
+            .await;
+        assert_eq!(got.answers.len(), 1);
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 1);
+
+        // Round 2 asks for first_wave = 2, but only 1 node is ready; `bad` must stay untouched.
+        c.prefer(0);
+        let got = c
+            .collect::<u64, u64, _, _>(
+                "m",
+                json!([]),
+                CollectOptions {
+                    all_ready: false,
+                    first_wave: 2,
+                },
+                Ok,
+                |a| !a.is_empty(),
+            )
+            .await;
+        assert_eq!(got.answers.len(), 1);
+        assert_eq!(got.answers[0].value, 42);
+        assert_eq!(
+            bad_hits.load(Ordering::SeqCst),
+            1,
+            "cooled node was queried during first_wave"
+        );
     }
 }
