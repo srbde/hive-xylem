@@ -49,9 +49,11 @@ pub fn validate_node_urls(nodes: &[String], allow_insecure: bool) -> Result<(), 
         match url.scheme() {
             "https" => {}
             "http" if allow_insecure || is_loopback_host(host) => {}
-            "http" => return Err(XylemError::ConfigError(format!(
+            "http" => {
+                return Err(XylemError::ConfigError(format!(
                 "refusing plain-http node `{host}`: use https, a localhost node, or allow_insecure"
-            ))),
+            )))
+            }
             other => {
                 return Err(XylemError::ConfigError(format!(
                     "unsupported node URL scheme `{other}` for host `{host}`"
@@ -62,23 +64,39 @@ pub fn validate_node_urls(nodes: &[String], allow_insecure: bool) -> Result<(), 
     Ok(())
 }
 
+/// Why [`read_body_capped`] returned no body.
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    TooLarge(usize),
+    Read(reqwest::Error),
+}
+
+impl From<BodyError> for XylemError {
+    fn from(e: BodyError) -> Self {
+        match e {
+            BodyError::TooLarge(max) => {
+                XylemError::HttpError(format!("response body exceeded {max} byte cap"))
+            }
+            BodyError::Read(e) => XylemError::HttpError(e.to_string()),
+        }
+    }
+}
+
 /// Read a response body, giving up as soon as it is known to exceed `max_bytes`.
 pub(crate) async fn read_body_capped(
     resp: &mut reqwest::Response,
     max_bytes: usize,
-) -> Result<Vec<u8>, XylemError> {
-    let too_large =
-        || XylemError::HttpError(format!("response body exceeded {max_bytes} byte cap"));
+) -> Result<Vec<u8>, BodyError> {
     if resp
         .content_length()
         .is_some_and(|len| len > max_bytes as u64)
     {
-        return Err(too_large());
+        return Err(BodyError::TooLarge(max_bytes));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(BodyError::Read)? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(too_large());
+            return Err(BodyError::TooLarge(max_bytes));
         }
         buf.extend_from_slice(&chunk);
     }

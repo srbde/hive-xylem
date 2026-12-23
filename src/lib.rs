@@ -6,6 +6,7 @@ pub mod haf;
 pub mod http;
 pub mod memo;
 pub mod operations;
+pub mod quorum;
 pub mod transaction;
 pub mod types;
 
