@@ -441,6 +441,54 @@ impl QuorumClient {
         out
     }
 
+    /// Ask one specific node (an index into [`QuorumClient::nodes`]) and decode its `result`.
+    ///
+    /// For reads that must stay on one node, such as a history query that has to be at least as
+    /// recent as a head block the same node just reported, or confirming a block against the
+    /// node that claims it. Uses the same size cap, redirect rule and failure classification as
+    /// [`QuorumClient::collect`], and feeds the same cooldown bookkeeping: a failing node is
+    /// deprioritized for later rounds, a success clears its cooldown.
+    pub async fn call_node<R: DeserializeOwned>(
+        &self,
+        node: usize,
+        method: &str,
+        params: Value,
+    ) -> Result<R, NodeFailure> {
+        let Some(url) = self.nodes.get(node) else {
+            return Err(NodeFailure {
+                node,
+                url: String::new(),
+                kind: FailureKind::Rpc,
+                message: format!(
+                    "no node with index {node} ({} configured)",
+                    self.nodes.len()
+                ),
+            });
+        };
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        match self.call_endpoint::<R>(url, &payload).await {
+            Ok(v) => {
+                self.cooldown_until_ms[node].store(0, Ordering::Relaxed);
+                Ok(v)
+            }
+            Err((kind, message)) => {
+                match kind {
+                    FailureKind::Payload => {}
+                    FailureKind::RateLimited => {
+                        self.set_cooldown(node, self.rate_limit_cooldown_ms)
+                    }
+                    _ => self.set_cooldown(node, self.error_cooldown_ms),
+                }
+                Err(NodeFailure {
+                    node,
+                    url: url.clone(),
+                    kind,
+                    message,
+                })
+            }
+        }
+    }
+
     /// The simplest quorum read: `quorum` distinct nodes must return identical values.
     pub async fn call_quorum<T>(&self, method: &str, params: Value) -> Result<T, QuorumError>
     where
@@ -826,5 +874,58 @@ mod tests {
             .await;
         assert!(got.failures.is_empty(), "{:?}", got.failures);
         assert_eq!(got.answers[0].value, vec![r#"{"type":"x","n":1}"#, "2"]);
+    }
+
+    #[tokio::test]
+    async fn call_node_asks_only_that_node_and_decodes_its_result() {
+        let (a, hits_a) = server(200, ok(json!("from-a"))).await;
+        let (b, hits_b) = server(200, ok(json!("from-b"))).await;
+        let c = client(vec![a, b], 2);
+        let v: String = c.call_node(1, "m", json!([])).await.unwrap();
+        assert_eq!(v, "from-b");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn call_node_classifies_failures_and_feeds_the_cooldown() {
+        let (bad, bad_hits) = server(500, String::new()).await;
+        let (good, _) = server(200, ok(json!(1))).await;
+        let c = client(vec![bad, good], 1);
+        let e = c.call_node::<Value>(0, "m", json!([])).await.unwrap_err();
+        assert_eq!((e.node, e.kind), (0, FailureKind::Http));
+        assert_eq!(bad_hits.load(Ordering::SeqCst), 1);
+        // The failed node is now behind the healthy one, so a satisfied round never reaches it.
+        c.prefer(0);
+        let got = c
+            .collect::<Value, Value, _, _>("m", json!([]), CollectOptions::default(), Ok, |a| {
+                !a.is_empty()
+            })
+            .await;
+        assert_eq!(got.answers[0].node, 1);
+        assert_eq!(
+            bad_hits.load(Ordering::SeqCst),
+            1,
+            "cooled node was asked again"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_node_oversized_body_is_payload_without_cooldown_and_bad_index_errors() {
+        let big = ok(json!("x".repeat(4096)));
+        let (huge, hits) = server(200, big).await;
+        let c = QuorumClient::builder(vec![huge])
+            .quorum(1)
+            .max_response_bytes(512)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let e = c.call_node::<Value>(0, "m", json!([])).await.unwrap_err();
+        assert_eq!(e.kind, FailureKind::Payload);
+        // no cooldown: asked again straight away
+        let _ = c.call_node::<Value>(0, "m", json!([])).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let e = c.call_node::<Value>(7, "m", json!([])).await.unwrap_err();
+        assert!(e.message.contains("no node with index 7"), "{}", e.message);
     }
 }
