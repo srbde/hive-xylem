@@ -1,5 +1,5 @@
 use crate::errors::XylemError;
-use crate::types::AssetAmount;
+use crate::types::{AssetAmount, HiveTime};
 use serde_json::{json, Value};
 
 /// Helper to serialize a u64 as LEB128 varint bytes
@@ -98,6 +98,7 @@ pub fn deserialize_op(
         2 => Transfer::from_bytes(bytes, pos),
         3 => TransferToVesting::from_bytes(bytes, pos),
         4 => WithdrawVesting::from_bytes(bytes, pos),
+        5 => LimitOrderCreate::from_bytes(bytes, pos),
         18 => CustomJson::from_bytes(bytes, pos),
         20 => SetWithdrawVestingRoute::from_bytes(bytes, pos),
         32 => TransferToSavings::from_bytes(bytes, pos),
@@ -110,7 +111,7 @@ pub fn deserialize_op(
     }
 }
 
-pub trait Operation: std::fmt::Debug + Send {
+pub trait Operation: std::fmt::Debug + Send + Sync {
     /// Convert to JSON representation: (op_name, op_body)
     fn to_dict(&self) -> (String, Value);
     /// Serialize operation to binary bytes
@@ -332,6 +333,88 @@ impl Operation for CustomJson {
             json,
             required_auths,
             required_posting_auths,
+        }))
+    }
+}
+
+/// Place a limit order on the internal HIVE/HBD market (op id 5).
+#[derive(Debug, Clone)]
+pub struct LimitOrderCreate {
+    pub owner: String,
+    pub orderid: u32,
+    pub amount_to_sell: String, // e.g. "1.000 HIVE"
+    pub min_to_receive: String, // e.g. "0.250 HBD"
+    pub fill_or_kill: bool,
+    pub expiration: HiveTime,
+}
+
+impl Operation for LimitOrderCreate {
+    fn to_dict(&self) -> (String, Value) {
+        (
+            "limit_order_create".to_string(),
+            json!({
+                "owner": self.owner,
+                "orderid": self.orderid,
+                "amount_to_sell": self.amount_to_sell,
+                "min_to_receive": self.min_to_receive,
+                "fill_or_kill": self.fill_or_kill,
+                "expiration": self.expiration.to_string()
+            }),
+        )
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, XylemError> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&serialize_varint(5));
+        serialize_string(&mut buf, &self.owner);
+        buf.extend_from_slice(&self.orderid.to_le_bytes());
+        buf.extend_from_slice(&AssetAmount::parse(&self.amount_to_sell)?.to_bytes()?);
+        buf.extend_from_slice(&AssetAmount::parse(&self.min_to_receive)?.to_bytes()?);
+        buf.push(self.fill_or_kill as u8);
+        let exp = u32::try_from(self.expiration.unix_timestamp()).map_err(|_| {
+            XylemError::SerializationError("order expiration outside u32 range".to_string())
+        })?;
+        buf.extend_from_slice(&exp.to_le_bytes());
+        Ok(buf)
+    }
+
+    fn from_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<dyn Operation>, XylemError> {
+        let owner = deserialize_string(bytes, pos)?;
+        let id_bytes: [u8; 4] = bytes
+            .get(*pos..*pos + 4)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| XylemError::SerializationError("truncated orderid".to_string()))?;
+        *pos += 4;
+        let amount_to_sell = AssetAmount::from_bytes(bytes, pos)?.to_string();
+        let min_to_receive = AssetAmount::from_bytes(bytes, pos)?.to_string();
+        let fill_or_kill = match bytes.get(*pos) {
+            Some(0) => false,
+            Some(1) => true,
+            Some(invalid) => {
+                return Err(XylemError::SerializationError(format!(
+                    "invalid fill_or_kill boolean byte: {}",
+                    invalid
+                )))
+            }
+            None => {
+                return Err(XylemError::SerializationError(
+                    "truncated fill_or_kill".to_string(),
+                ))
+            }
+        };
+        *pos += 1;
+        let exp_bytes: [u8; 4] = bytes
+            .get(*pos..*pos + 4)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| XylemError::SerializationError("truncated expiration".to_string()))?;
+        *pos += 4;
+        Ok(Box::new(LimitOrderCreate {
+            owner,
+            orderid: u32::from_le_bytes(id_bytes),
+            amount_to_sell,
+            min_to_receive,
+            fill_or_kill,
+            expiration: HiveTime::from_unix_timestamp(u32::from_le_bytes(exp_bytes) as i64)?,
         }))
     }
 }
@@ -1089,6 +1172,50 @@ impl Operation for AccountUpdate {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn limit_order_create_roundtrip_and_wire_bytes() {
+        let op = LimitOrderCreate {
+            owner: "alice".into(),
+            orderid: 0x0102_0304,
+            amount_to_sell: "1.234 HIVE".into(),
+            min_to_receive: "0.500 HBD".into(),
+            fill_or_kill: true,
+            expiration: HiveTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        };
+        let bytes = op.to_bytes().unwrap();
+        // op id 5, "alice", orderid LE, legacy SBD/STEEM wire symbols, fok, expiration LE
+        let mut want = vec![5u8, 5];
+        want.extend_from_slice(b"alice");
+        want.extend_from_slice(&[4, 3, 2, 1]);
+        want.extend_from_slice(&1234i64.to_le_bytes());
+        want.push(3);
+        want.extend_from_slice(b"STEEM\0\0");
+        want.extend_from_slice(&500i64.to_le_bytes());
+        want.push(3);
+        want.extend_from_slice(b"SBD\0\0\0\0");
+        want.push(1);
+        want.extend_from_slice(&1_800_000_000u32.to_le_bytes());
+        assert_eq!(bytes, want);
+
+        let mut pos = 0;
+        let id = deserialize_varint(&bytes, &mut pos).unwrap();
+        let back = deserialize_op(id, &bytes, &mut pos).unwrap();
+        assert_eq!(pos, bytes.len());
+        assert_eq!(back.to_bytes().unwrap(), bytes);
+        let (name, body) = back.to_dict();
+        assert_eq!(name, "limit_order_create");
+        assert_eq!(body["expiration"], "2027-01-15T08:00:00");
+
+        // Non-canonical boolean byte for fill_or_kill must be rejected.
+        let mut bad = bytes.clone();
+        let fok_idx = bad.len() - 5;
+        bad[fok_idx] = 2;
+        let mut pos = 0;
+        let id = deserialize_varint(&bad, &mut pos).unwrap();
+        let err = deserialize_op(id, &bad, &mut pos).unwrap_err();
+        assert!(err.to_string().contains("fill_or_kill"), "{err}");
+    }
+
     use super::*;
     use crate::types::Authority;
     use std::collections::HashMap;

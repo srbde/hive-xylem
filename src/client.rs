@@ -1,4 +1,7 @@
-use crate::errors::XylemError;
+use crate::errors::{BroadcastError, XylemError};
+use crate::http::{
+    build_http_client, read_body_capped, validate_node_urls, DEFAULT_MAX_RESPONSE_BYTES,
+};
 use crate::transaction::Transaction;
 use crate::types::{
     AccountData, AppliedOperation, AssetAmount, Block, BlockHeader, ChainProperties,
@@ -9,24 +12,154 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// Result of a confirmed [`Client::broadcast_transaction_synchronous`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BroadcastReceipt {
+    /// Transaction id (first 20 bytes of the SHA-256 of the unsigned bytes, hex).
+    pub tx_id: String,
+    /// Block that included the transaction, when the node reported it.
+    pub block_num: Option<u64>,
+    /// Index of the transaction inside that block, when the node reported it.
+    pub trx_num: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BroadcastVerdict {
+    Confirmed(BroadcastReceipt),
+    Failed(String),
+}
+
+/// Decide what one node's `broadcast_transaction_synchronous` answer means for `tx_id`.
+/// `after_earlier_node` is true when a previous node has already been handed the transaction.
+fn interpret_broadcast_response(
+    body: &Value,
+    tx_id: &str,
+    after_earlier_node: bool,
+) -> BroadcastVerdict {
+    if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
+        if after_earlier_node
+            && err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("duplicate transaction")
+        {
+            return BroadcastVerdict::Confirmed(BroadcastReceipt {
+                tx_id: tx_id.to_string(),
+                block_num: None,
+                trx_num: None,
+            });
+        }
+        return BroadcastVerdict::Failed(format!("RPC error: {err}"));
+    }
+    match body.get("result") {
+        Some(r)
+            if r.get("id").and_then(Value::as_str) == Some(tx_id)
+                && r.get("expired").and_then(Value::as_bool) != Some(true) =>
+        {
+            BroadcastVerdict::Confirmed(BroadcastReceipt {
+                tx_id: tx_id.to_string(),
+                block_num: r.get("block_num").and_then(Value::as_u64),
+                trx_num: r.get("trx_num").and_then(Value::as_u64),
+            })
+        }
+        _ => BroadcastVerdict::Failed(format!("result does not confirm tx {tx_id}")),
+    }
+}
+
 pub struct Client {
     nodes: Vec<String>,
     current_node_index: AtomicUsize,
     http_client: reqwest::Client,
+    max_response_bytes: usize,
+}
+
+/// Configures a [`Client`]. Defaults: no redirects, a 32 MiB response cap, plain `http` allowed
+/// (use [`ClientBuilder::require_https`] to restrict it to `https` and loopback nodes).
+#[derive(Debug, Clone)]
+pub struct ClientBuilder {
+    nodes: Vec<String>,
+    timeout: Duration,
+    connect_timeout: Option<Duration>,
+    user_agent: Option<String>,
+    max_response_bytes: usize,
+    require_https: bool,
+}
+
+impl ClientBuilder {
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
+        self.user_agent = Some(ua.into());
+        self
+    }
+
+    /// Largest accepted response body in bytes (default 32 MiB).
+    pub fn max_response_bytes(mut self, max: usize) -> Self {
+        self.max_response_bytes = max;
+        self
+    }
+
+    /// Reject plain-`http` nodes other than loopback ones when building.
+    pub fn require_https(mut self, yes: bool) -> Self {
+        self.require_https = yes;
+        self
+    }
+
+    pub fn build(self) -> Result<Client, XylemError> {
+        validate_node_urls(&self.nodes, !self.require_https)?;
+        let http_client = build_http_client(
+            self.timeout,
+            self.connect_timeout,
+            self.user_agent.as_deref(),
+        )?;
+        Ok(Client {
+            nodes: self.nodes,
+            current_node_index: AtomicUsize::new(0),
+            http_client,
+            max_response_bytes: self.max_response_bytes,
+        })
+    }
 }
 
 impl Client {
+    /// Start configuring a client over `nodes`.
+    pub fn builder(nodes: Vec<String>) -> ClientBuilder {
+        ClientBuilder {
+            nodes,
+            timeout: Duration::from_secs(30),
+            connect_timeout: None,
+            user_agent: None,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            require_https: false,
+        }
+    }
+
+    /// Client with default hardening (no redirects, 32 MiB response cap) and permissive URLs.
+    /// Use [`Client::builder`] for stricter settings.
     pub fn new(nodes: Vec<String>, timeout_secs: u64) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .build()
+        let http_client = build_http_client(Duration::from_secs(timeout_secs), None, None)
             .unwrap_or_else(|_| reqwest::Client::new());
 
         Client {
             nodes,
             current_node_index: AtomicUsize::new(0),
             http_client,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
+    }
+
+    /// Decode a JSON body, enforcing the response cap while reading.
+    async fn read_json(&self, mut resp: reqwest::Response) -> Result<Value, XylemError> {
+        let buf = read_body_capped(&mut resp, self.max_response_bytes).await?;
+        Ok(serde_json::from_slice(&buf)?)
     }
 
     pub fn nodes(&self) -> &Vec<String> {
@@ -81,7 +214,7 @@ impl Client {
                             self.rotate_node();
                             continue;
                         }
-                        match resp.json::<Value>().await {
+                        match self.read_json(resp).await {
                             Ok(body_val) => {
                                 if let Some(err_val) = body_val.get("error") {
                                     let err_code = err_val.get("code").and_then(|c| c.as_i64());
@@ -188,6 +321,92 @@ impl Client {
             )
             .await?;
         Ok(resp)
+    }
+
+    /// Broadcast with `condenser_api.broadcast_transaction_synchronous` and wait for inclusion.
+    ///
+    /// Unlike [`Client::broadcast_transaction`], this makes a single pass over the nodes (no
+    /// retries or backoff, since the transaction is the same signed bytes either way) and only
+    /// reports success when a node confirms *this exact transaction*: the result `id` equals the
+    /// local transaction id and the result is not `expired`. On success the same signed bytes are
+    /// also handed to a second node in the background.
+    ///
+    /// A `"duplicate transaction"` rejection counts as success only from the second node on,
+    /// because only then has an earlier node demonstrably been handed the transaction; a lone
+    /// (possibly dishonest) first node must not be able to make a dropped transaction look sent.
+    ///
+    /// Every failure after the transaction left this process is
+    /// [`BroadcastError::OutcomeUnknown`].
+    pub async fn broadcast_transaction_synchronous(
+        &self,
+        tx: &Transaction,
+    ) -> Result<BroadcastReceipt, BroadcastError> {
+        if self.nodes.is_empty() {
+            return Err(BroadcastError::NotSent(XylemError::RpcError(
+                "no nodes configured".to_string(),
+            )));
+        }
+        if tx.signatures.is_empty() {
+            return Err(BroadcastError::NotSent(XylemError::CryptoError(
+                "transaction is not signed".to_string(),
+            )));
+        }
+        let tx_id = tx.id().map_err(BroadcastError::NotSent)?;
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "condenser_api.broadcast_transaction_synchronous",
+            "params": [tx.to_dict()],
+        });
+
+        let n = self.nodes.len();
+        let start = self.current_node_index.load(Ordering::Relaxed) % n;
+        let mut last_err = String::from("no response");
+        let mut handed_to_earlier_node = false;
+        for i in 0..n {
+            let node = &self.nodes[(start + i) % n];
+            let sent = self.http_client.post(node).json(&payload).send().await;
+            let resp = match sent {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    handed_to_earlier_node = true;
+                    last_err = format!("{node}: HTTP {}", r.status());
+                    continue;
+                }
+                Err(e) => {
+                    if !e.is_connect() {
+                        handed_to_earlier_node = true;
+                    }
+                    last_err = format!("{node}: request error: {e}");
+                    continue;
+                }
+            };
+            let body = match self.read_json(resp).await {
+                Ok(b) => b,
+                Err(e) => {
+                    handed_to_earlier_node = true;
+                    last_err = format!("{node}: invalid response: {e}");
+                    continue;
+                }
+            };
+            match interpret_broadcast_response(&body, &tx_id, handed_to_earlier_node) {
+                BroadcastVerdict::Confirmed(receipt) => {
+                    if n > 1 {
+                        let next = self.nodes[(start + i + 1) % n].clone();
+                        let (http, payload) = (self.http_client.clone(), payload.clone());
+                        tokio::spawn(async move {
+                            let _ = http.post(next).json(&payload).send().await;
+                        });
+                    }
+                    return Ok(receipt);
+                }
+                BroadcastVerdict::Failed(msg) => {
+                    handed_to_earlier_node = true;
+                    last_err = format!("{node}: {msg}");
+                }
+            }
+        }
+        Err(BroadcastError::OutcomeUnknown(last_err))
     }
 
     /// Retrieve account names associated with the given public keys.
@@ -1082,5 +1301,253 @@ mod tests {
             serde_json::to_value(withdrawals[0].complete).unwrap(),
             json!("2026-06-18T12:00:00")
         );
+    }
+
+    // ---- broadcast_transaction_synchronous ----
+
+    /// Serve `status`/`body` to every connection, counting requests.
+    async fn spawn_scripted_server(status: u16, body: String) -> (String, Arc<AtomicU32>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let hits = Arc::new(AtomicU32::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (url, hits)
+    }
+
+    fn signed_test_tx() -> Transaction {
+        use crate::operations::Transfer;
+        use crate::types::HiveTime;
+        let mut tx = Transaction::new(1, 2, HiveTime::from_unix_timestamp(1_800_000_000).unwrap());
+        tx.append_op(Box::new(Transfer {
+            from: "alice".into(),
+            to: "bob".into(),
+            amount: "1.000 HIVE".into(),
+            memo: String::new(),
+        }));
+        tx.sign(
+            "5J3mBbAH58CpQ3Y5RNJpUKPE62SQ5tfcvU2JpbnkeyhfsYB1Jcn",
+            "beeab0de00000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap();
+        tx
+    }
+
+    fn ok_body(id: &str) -> String {
+        json!({"jsonrpc":"2.0","id":1,"result":{"id":id,"block_num":77,"trx_num":3,"expired":false}})
+            .to_string()
+    }
+
+    #[test]
+    fn interpret_requires_matching_id_and_not_expired() {
+        let id = "aa".repeat(20);
+        let good = json!({"result":{"id":id,"block_num":5,"trx_num":1,"expired":false}});
+        assert_eq!(
+            interpret_broadcast_response(&good, &id, false),
+            BroadcastVerdict::Confirmed(BroadcastReceipt {
+                tx_id: id.clone(),
+                block_num: Some(5),
+                trx_num: Some(1)
+            })
+        );
+        let other = json!({"result":{"id":"bb".repeat(20),"expired":false}});
+        assert!(matches!(
+            interpret_broadcast_response(&other, &id, false),
+            BroadcastVerdict::Failed(_)
+        ));
+        let expired = json!({"result":{"id":id,"expired":true}});
+        assert!(matches!(
+            interpret_broadcast_response(&expired, &id, false),
+            BroadcastVerdict::Failed(_)
+        ));
+        assert!(matches!(
+            interpret_broadcast_response(&json!({}), &id, false),
+            BroadcastVerdict::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn duplicate_is_trusted_only_after_an_earlier_node() {
+        let id = "cc".repeat(20);
+        let dup = json!({"error":{"code":-32000,"message":"Duplicate transaction check failed"}});
+        assert!(matches!(
+            interpret_broadcast_response(&dup, &id, false),
+            BroadcastVerdict::Failed(_)
+        ));
+        assert!(matches!(
+            interpret_broadcast_response(&dup, &id, true),
+            BroadcastVerdict::Confirmed(_)
+        ));
+        let other = json!({"error":{"message":"missing required active authority"}});
+        assert!(matches!(
+            interpret_broadcast_response(&other, &id, true),
+            BroadcastVerdict::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sync_broadcast_fails_over_and_confirms() {
+        let tx = signed_test_tx();
+        let id = tx.id().unwrap();
+        let (bad, _) = spawn_scripted_server(502, String::new()).await;
+        let (good, _) = spawn_scripted_server(200, ok_body(&id)).await;
+        let client = Client::new(vec![bad, good], 2);
+        let r = client.broadcast_transaction_synchronous(&tx).await.unwrap();
+        assert_eq!(
+            (r.tx_id.as_str(), r.block_num, r.trx_num),
+            (id.as_str(), Some(77), Some(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_broadcast_unconfirmed_is_outcome_unknown_single_pass() {
+        let tx = signed_test_tx();
+        let wrong = ok_body(&"00".repeat(20));
+        let (a, hits_a) = spawn_scripted_server(200, wrong.clone()).await;
+        let (b, hits_b) = spawn_scripted_server(500, String::new()).await;
+        let client = Client::new(vec![a, b], 2);
+        let err = client
+            .broadcast_transaction_synchronous(&tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BroadcastError::OutcomeUnknown(_)), "{err}");
+        // one pass: no retry rounds
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_broadcast_duplicate_on_first_node_is_not_success() {
+        let tx = signed_test_tx();
+        let dup = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Duplicate transaction"}}).to_string();
+        let (a, _) = spawn_scripted_server(200, dup).await;
+        let client = Client::new(vec![a], 2);
+        let err = client
+            .broadcast_transaction_synchronous(&tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BroadcastError::OutcomeUnknown(_)));
+    }
+
+    #[tokio::test]
+    async fn sync_broadcast_duplicate_after_connect_refused_is_not_success() {
+        let tx = signed_test_tx();
+        // Bind and drop a listener so we have a port that refuses connections.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!(
+            "http://127.0.0.1:{}",
+            closed_listener.local_addr().unwrap().port()
+        );
+        drop(closed_listener);
+
+        let dup = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Duplicate transaction"}}).to_string();
+        let (dishonest, _) = spawn_scripted_server(200, dup).await;
+        let client = Client::new(vec![dead_url, dishonest], 2);
+        let err = client
+            .broadcast_transaction_synchronous(&tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BroadcastError::OutcomeUnknown(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn sync_broadcast_unsigned_or_no_nodes_is_not_sent() {
+        let mut tx = signed_test_tx();
+        let client = Client::new(vec![], 2);
+        assert!(matches!(
+            client.broadcast_transaction_synchronous(&tx).await,
+            Err(BroadcastError::NotSent(_))
+        ));
+        tx.signatures.clear();
+        let client = Client::new(vec!["http://127.0.0.1:1".into()], 2);
+        assert!(matches!(
+            client.broadcast_transaction_synchronous(&tx).await,
+            Err(BroadcastError::NotSent(_))
+        ));
+    }
+
+    // ---- hardening ----
+
+    #[tokio::test]
+    async fn oversized_response_is_rejected() {
+        let big = json!({"jsonrpc":"2.0","id":1,"result":"x".repeat(5000)}).to_string();
+        let (url, _) = spawn_scripted_server(200, big).await;
+        let client = Client::builder(vec![url])
+            .timeout(Duration::from_secs(2))
+            .max_response_bytes(1024)
+            .build()
+            .unwrap();
+        let err = client
+            .call("condenser_api", "get_config", json!([]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cap"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let (target, target_hits) = spawn_scripted_server(200, ok_body("x")).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = Client::new(vec![url], 2);
+        assert!(client
+            .call("condenser_api", "get_config", json!([]))
+            .await
+            .is_err());
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target was contacted"
+        );
+    }
+
+    #[test]
+    fn builder_require_https_rejects_remote_http() {
+        let remote = vec!["http://api.example.com".to_string()];
+        assert!(Client::builder(remote.clone())
+            .require_https(true)
+            .build()
+            .is_err());
+        assert!(Client::builder(remote).build().is_ok());
+        assert!(Client::builder(vec!["http://127.0.0.1:8091".to_string()])
+            .require_https(true)
+            .build()
+            .is_ok());
+    }
+
+    /// Futures must be `Send` so callers can `tokio::spawn` them on a multi-threaded runtime.
+    #[test]
+    fn broadcast_and_call_futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let client = Client::new(vec![], 1);
+        let tx = signed_test_tx();
+        assert_send(&client.broadcast_transaction_synchronous(&tx));
+        assert_send(&client.broadcast_transaction(&tx));
+        assert_send(&client.get_dynamic_global_properties());
     }
 }

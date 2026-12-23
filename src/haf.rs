@@ -39,11 +39,8 @@ impl Client {
         };
 
         let base_url = trimmed.trim_end_matches('/').to_string();
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout))
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| XylemError::HttpError(e.to_string()))?;
+        let http_client =
+            crate::http::build_http_client(Duration::from_secs(timeout), None, Some(USER_AGENT))?;
 
         Ok(Client {
             base_url,
@@ -63,10 +60,14 @@ impl Client {
             .header("Accept", "application/json")
             .send()
             .await?;
+        let mut resp = resp;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::http::read_body_capped(&mut resp, 64 * 1024)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             return Err(XylemError::RpcError(format!(
                 "haf request failed ({}): {}",
                 status,
@@ -74,8 +75,9 @@ impl Client {
             )));
         }
 
-        let val: serde_json::Value = resp.json().await?;
-        Ok(val)
+        let buf = crate::http::read_body_capped(&mut resp, crate::http::DEFAULT_MAX_RESPONSE_BYTES)
+            .await?;
+        Ok(serde_json::from_slice(&buf)?)
     }
 
     pub async fn reputation(&self, account: &str) -> Result<ReputationResult, XylemError> {
