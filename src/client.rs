@@ -362,16 +362,21 @@ impl Client {
         let n = self.nodes.len();
         let start = self.current_node_index.load(Ordering::Relaxed) % n;
         let mut last_err = String::from("no response");
+        let mut handed_to_earlier_node = false;
         for i in 0..n {
             let node = &self.nodes[(start + i) % n];
             let sent = self.http_client.post(node).json(&payload).send().await;
             let resp = match sent {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
+                    handed_to_earlier_node = true;
                     last_err = format!("{node}: HTTP {}", r.status());
                     continue;
                 }
                 Err(e) => {
+                    if !e.is_connect() {
+                        handed_to_earlier_node = true;
+                    }
                     last_err = format!("{node}: request error: {e}");
                     continue;
                 }
@@ -379,11 +384,12 @@ impl Client {
             let body = match self.read_json(resp).await {
                 Ok(b) => b,
                 Err(e) => {
+                    handed_to_earlier_node = true;
                     last_err = format!("{node}: invalid response: {e}");
                     continue;
                 }
             };
-            match interpret_broadcast_response(&body, &tx_id, i > 0) {
+            match interpret_broadcast_response(&body, &tx_id, handed_to_earlier_node) {
                 BroadcastVerdict::Confirmed(receipt) => {
                     if n > 1 {
                         let next = self.nodes[(start + i + 1) % n].clone();
@@ -394,7 +400,10 @@ impl Client {
                     }
                     return Ok(receipt);
                 }
-                BroadcastVerdict::Failed(msg) => last_err = format!("{node}: {msg}"),
+                BroadcastVerdict::Failed(msg) => {
+                    handed_to_earlier_node = true;
+                    last_err = format!("{node}: {msg}");
+                }
             }
         }
         Err(BroadcastError::OutcomeUnknown(last_err))
@@ -1433,6 +1442,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BroadcastError::OutcomeUnknown(_)));
+    }
+
+    #[tokio::test]
+    async fn sync_broadcast_duplicate_after_connect_refused_is_not_success() {
+        let tx = signed_test_tx();
+        // Bind and drop a listener so we have a port that refuses connections.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!(
+            "http://127.0.0.1:{}",
+            closed_listener.local_addr().unwrap().port()
+        );
+        drop(closed_listener);
+
+        let dup = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Duplicate transaction"}}).to_string();
+        let (dishonest, _) = spawn_scripted_server(200, dup).await;
+        let client = Client::new(vec![dead_url, dishonest], 2);
+        let err = client
+            .broadcast_transaction_synchronous(&tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BroadcastError::OutcomeUnknown(_)), "{err}");
     }
 
     #[tokio::test]
