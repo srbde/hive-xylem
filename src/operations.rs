@@ -387,9 +387,21 @@ impl Operation for LimitOrderCreate {
         *pos += 4;
         let amount_to_sell = AssetAmount::from_bytes(bytes, pos)?.to_string();
         let min_to_receive = AssetAmount::from_bytes(bytes, pos)?.to_string();
-        let fok = *bytes
-            .get(*pos)
-            .ok_or_else(|| XylemError::SerializationError("truncated fill_or_kill".to_string()))?;
+        let fill_or_kill = match bytes.get(*pos) {
+            Some(0) => false,
+            Some(1) => true,
+            Some(invalid) => {
+                return Err(XylemError::SerializationError(format!(
+                    "invalid fill_or_kill boolean byte: {}",
+                    invalid
+                )))
+            }
+            None => {
+                return Err(XylemError::SerializationError(
+                    "truncated fill_or_kill".to_string(),
+                ))
+            }
+        };
         *pos += 1;
         let exp_bytes: [u8; 4] = bytes
             .get(*pos..*pos + 4)
@@ -401,7 +413,7 @@ impl Operation for LimitOrderCreate {
             orderid: u32::from_le_bytes(id_bytes),
             amount_to_sell,
             min_to_receive,
-            fill_or_kill: fok != 0,
+            fill_or_kill,
             expiration: HiveTime::from_unix_timestamp(u32::from_le_bytes(exp_bytes) as i64)?,
         }))
     }
@@ -1193,6 +1205,15 @@ mod tests {
         let (name, body) = back.to_dict();
         assert_eq!(name, "limit_order_create");
         assert_eq!(body["expiration"], "2027-01-15T08:00:00");
+
+        // Non-canonical boolean byte for fill_or_kill must be rejected.
+        let mut bad = bytes.clone();
+        let fok_idx = bad.len() - 5;
+        bad[fok_idx] = 2;
+        let mut pos = 0;
+        let id = deserialize_varint(&bad, &mut pos).unwrap();
+        let err = deserialize_op(id, &bad, &mut pos).unwrap_err();
+        assert!(err.to_string().contains("fill_or_kill"), "{err}");
     }
 
     use super::*;
