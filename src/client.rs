@@ -1,4 +1,7 @@
 use crate::errors::{BroadcastError, XylemError};
+use crate::http::{
+    build_http_client, read_body_capped, validate_node_urls, DEFAULT_MAX_RESPONSE_BYTES,
+};
 use crate::transaction::Transaction;
 use crate::types::{
     AccountData, AppliedOperation, AssetAmount, Block, BlockHeader, ChainProperties,
@@ -67,20 +70,96 @@ pub struct Client {
     nodes: Vec<String>,
     current_node_index: AtomicUsize,
     http_client: reqwest::Client,
+    max_response_bytes: usize,
+}
+
+/// Configures a [`Client`]. Defaults: no redirects, a 32 MiB response cap, plain `http` allowed
+/// (use [`ClientBuilder::require_https`] to restrict it to `https` and loopback nodes).
+#[derive(Debug, Clone)]
+pub struct ClientBuilder {
+    nodes: Vec<String>,
+    timeout: Duration,
+    connect_timeout: Option<Duration>,
+    user_agent: Option<String>,
+    max_response_bytes: usize,
+    require_https: bool,
+}
+
+impl ClientBuilder {
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
+        self.user_agent = Some(ua.into());
+        self
+    }
+
+    /// Largest accepted response body in bytes (default 32 MiB).
+    pub fn max_response_bytes(mut self, max: usize) -> Self {
+        self.max_response_bytes = max;
+        self
+    }
+
+    /// Reject plain-`http` nodes other than loopback ones when building.
+    pub fn require_https(mut self, yes: bool) -> Self {
+        self.require_https = yes;
+        self
+    }
+
+    pub fn build(self) -> Result<Client, XylemError> {
+        validate_node_urls(&self.nodes, !self.require_https)?;
+        let http_client = build_http_client(
+            self.timeout,
+            self.connect_timeout,
+            self.user_agent.as_deref(),
+        )?;
+        Ok(Client {
+            nodes: self.nodes,
+            current_node_index: AtomicUsize::new(0),
+            http_client,
+            max_response_bytes: self.max_response_bytes,
+        })
+    }
 }
 
 impl Client {
+    /// Start configuring a client over `nodes`.
+    pub fn builder(nodes: Vec<String>) -> ClientBuilder {
+        ClientBuilder {
+            nodes,
+            timeout: Duration::from_secs(30),
+            connect_timeout: None,
+            user_agent: None,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            require_https: false,
+        }
+    }
+
+    /// Client with default hardening (no redirects, 32 MiB response cap) and permissive URLs.
+    /// Use [`Client::builder`] for stricter settings.
     pub fn new(nodes: Vec<String>, timeout_secs: u64) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
-            .build()
+        let http_client = build_http_client(Duration::from_secs(timeout_secs), None, None)
             .unwrap_or_else(|_| reqwest::Client::new());
 
         Client {
             nodes,
             current_node_index: AtomicUsize::new(0),
             http_client,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
+    }
+
+    /// Decode a JSON body, enforcing the response cap while reading.
+    async fn read_json(&self, mut resp: reqwest::Response) -> Result<Value, XylemError> {
+        let buf = read_body_capped(&mut resp, self.max_response_bytes).await?;
+        Ok(serde_json::from_slice(&buf)?)
     }
 
     pub fn nodes(&self) -> &Vec<String> {
@@ -135,7 +214,7 @@ impl Client {
                             self.rotate_node();
                             continue;
                         }
-                        match resp.json::<Value>().await {
+                        match self.read_json(resp).await {
                             Ok(body_val) => {
                                 if let Some(err_val) = body_val.get("error") {
                                     let err_code = err_val.get("code").and_then(|c| c.as_i64());
@@ -297,7 +376,7 @@ impl Client {
                     continue;
                 }
             };
-            let body = match resp.json::<Value>().await {
+            let body = match self.read_json(resp).await {
                 Ok(b) => b,
                 Err(e) => {
                     last_err = format!("{node}: invalid response: {e}");
@@ -1370,5 +1449,64 @@ mod tests {
             client.broadcast_transaction_synchronous(&tx).await,
             Err(BroadcastError::NotSent(_))
         ));
+    }
+
+    // ---- hardening ----
+
+    #[tokio::test]
+    async fn oversized_response_is_rejected() {
+        let big = json!({"jsonrpc":"2.0","id":1,"result":"x".repeat(5000)}).to_string();
+        let (url, _) = spawn_scripted_server(200, big).await;
+        let client = Client::builder(vec![url])
+            .timeout(Duration::from_secs(2))
+            .max_response_bytes(1024)
+            .build()
+            .unwrap();
+        let err = client
+            .call("condenser_api", "get_config", json!([]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cap"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let (target, target_hits) = spawn_scripted_server(200, ok_body("x")).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = Client::new(vec![url], 2);
+        assert!(client
+            .call("condenser_api", "get_config", json!([]))
+            .await
+            .is_err());
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target was contacted"
+        );
+    }
+
+    #[test]
+    fn builder_require_https_rejects_remote_http() {
+        let remote = vec!["http://api.example.com".to_string()];
+        assert!(Client::builder(remote.clone())
+            .require_https(true)
+            .build()
+            .is_err());
+        assert!(Client::builder(remote).build().is_ok());
+        assert!(Client::builder(vec!["http://127.0.0.1:8091".to_string()])
+            .require_https(true)
+            .build()
+            .is_ok());
     }
 }

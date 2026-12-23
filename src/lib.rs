@@ -3,6 +3,7 @@ pub mod client;
 pub mod crypto;
 pub mod errors;
 pub mod haf;
+pub mod http;
 pub mod memo;
 pub mod operations;
 pub mod transaction;

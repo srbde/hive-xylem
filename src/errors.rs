@@ -15,6 +15,7 @@ pub enum XylemError {
     WrongOperationFieldType(String),
     MalformedAmount(String),
     MalformedAuthorizationArray(String),
+    ConfigError(String),
 }
 
 impl std::error::Error for XylemError {}
@@ -40,6 +41,7 @@ impl fmt::Display for XylemError {
                 write!(f, "wrong operation field type: {}", s)
             }
             XylemError::MalformedAmount(s) => write!(f, "malformed operation amount: {}", s),
+            XylemError::ConfigError(s) => write!(f, "configuration error: {}", s),
             XylemError::MalformedAuthorizationArray(s) => {
                 write!(f, "malformed authorization array: {}", s)
             }
