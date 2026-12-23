@@ -77,16 +77,39 @@ pub fn sign_transaction_bytes(
     let message = Message::from_digest_slice(&digest)
         .map_err(|e| XylemError::CryptoError(format!("invalid digest: {}", e)))?;
 
-    let sig = secp.sign_ecdsa_recoverable(&message, &secret_key);
-    let (rec_id, compact) = sig.serialize_compact();
+    // Hive consensus only accepts "canonical" signatures (see `is_canonical_signature`). A plain
+    // RFC6979 signature fails that rule about half the time, so retry with extra nonce data
+    // (the same approach as graphene's `sign_compact(require_canonical = true)`).
+    for counter in 0u32..10_000 {
+        let sig = if counter == 0 {
+            secp.sign_ecdsa_recoverable(&message, &secret_key)
+        } else {
+            let mut nonce = [0u8; 32];
+            nonce[..4].copy_from_slice(&counter.to_le_bytes());
+            secp.sign_ecdsa_recoverable_with_noncedata(&message, &secret_key, &nonce)
+        };
+        let (rec_id, compact) = sig.serialize_compact();
 
-    let recovery_byte = 27 + 4 + rec_id.to_i32() as u8;
+        let mut final_sig = [0u8; 65];
+        final_sig[0] = 27 + 4 + rec_id.to_i32() as u8;
+        final_sig[1..].copy_from_slice(&compact);
 
-    let mut final_sig = Vec::with_capacity(65);
-    final_sig.push(recovery_byte);
-    final_sig.extend_from_slice(&compact);
+        if is_canonical_signature(&final_sig) {
+            return Ok(hex::encode(final_sig));
+        }
+    }
+    Err(XylemError::CryptoError(
+        "failed to find a canonical signature within 10000 attempts".to_string(),
+    ))
+}
 
-    Ok(hex::encode(final_sig))
+/// Graphene/Hive canonical signature rule: both `r` and `s` must have the top bit clear and no
+/// redundant leading zero byte. Hive nodes reject signatures that violate it.
+pub fn is_canonical_signature(sig: &[u8; 65]) -> bool {
+    (sig[1] & 0x80) == 0
+        && !(sig[1] == 0 && (sig[2] & 0x80) == 0)
+        && (sig[33] & 0x80) == 0
+        && !(sig[33] == 0 && (sig[34] & 0x80) == 0)
 }
 
 /// Recover the Hive public key string ("STM...") from a 65-byte hex-encoded signature
@@ -181,5 +204,16 @@ mod tests {
 
         let recovered = recover_key_from_signature(&sig, &digest).unwrap();
         assert_eq!(recovered, expected_pub);
+    }
+
+    #[test]
+    fn test_signatures_are_always_canonical() {
+        let wif = test_wif();
+        let chain_id = "beeab0de00000000000000000000000000000000000000000000000000000000";
+        for i in 0u32..300 {
+            let sig = sign_transaction_bytes(&i.to_le_bytes(), wif, chain_id).unwrap();
+            let raw: [u8; 65] = hex::decode(sig).unwrap().try_into().unwrap();
+            assert!(is_canonical_signature(&raw), "non-canonical signature at {i}");
+        }
     }
 }
