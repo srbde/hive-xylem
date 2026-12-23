@@ -213,7 +213,10 @@ mod tests {
         for i in 0u32..300 {
             let sig = sign_transaction_bytes(&i.to_le_bytes(), wif, chain_id).unwrap();
             let raw: [u8; 65] = hex::decode(sig).unwrap().try_into().unwrap();
-            assert!(is_canonical_signature(&raw), "non-canonical signature at {i}");
+            assert!(
+                is_canonical_signature(&raw),
+                "non-canonical signature at {i}"
+            );
         }
     }
 }

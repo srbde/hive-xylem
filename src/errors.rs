@@ -70,3 +70,34 @@ impl From<secp256k1::Error> for XylemError {
         XylemError::CryptoError(err.to_string())
     }
 }
+
+/// Failure of [`Client::broadcast_transaction_synchronous`](crate::Client::broadcast_transaction_synchronous).
+///
+/// The split matters for anything that moves value: a signed transaction stays valid until its
+/// expiration, so after it has been handed to a node the caller cannot assume it did not happen.
+#[derive(Debug)]
+pub enum BroadcastError {
+    /// The transaction never left this process (no nodes, unsigned, unserializable). Safe to retry.
+    NotSent(XylemError),
+    /// The signed transaction was sent to at least one node but no node confirmed it. It may still
+    /// be included until it expires: account for it as if it happened, and do not sign a
+    /// replacement before the expiration (plus clock skew) has passed.
+    OutcomeUnknown(String),
+}
+
+impl fmt::Display for BroadcastError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BroadcastError::NotSent(e) => write!(f, "broadcast not sent: {}", e),
+            BroadcastError::OutcomeUnknown(s) => {
+                write!(
+                    f,
+                    "broadcast outcome unknown (tx may have been relayed): {}",
+                    s
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BroadcastError {}

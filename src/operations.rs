@@ -342,8 +342,8 @@ impl Operation for CustomJson {
 pub struct LimitOrderCreate {
     pub owner: String,
     pub orderid: u32,
-    pub amount_to_sell: String,  // e.g. "1.000 HIVE"
-    pub min_to_receive: String,  // e.g. "0.250 HBD"
+    pub amount_to_sell: String, // e.g. "1.000 HIVE"
+    pub min_to_receive: String, // e.g. "0.250 HBD"
     pub fill_or_kill: bool,
     pub expiration: HiveTime,
 }
