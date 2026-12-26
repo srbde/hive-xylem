@@ -25,6 +25,16 @@ pub fn deserialize_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, XylemErr
         }
         let byte = bytes[*pos];
         *pos += 1;
+        if shift == 63 && byte > 1 {
+            return Err(XylemError::SerializationError(
+                "varint overflow".to_string(),
+            ));
+        }
+        if shift > 0 && byte == 0 {
+            return Err(XylemError::SerializationError(
+                "non-minimal varint encoding".to_string(),
+            ));
+        }
         result |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             break;

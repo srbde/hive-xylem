@@ -251,24 +251,26 @@ impl AssetAmount {
         ]);
         *pos += 8;
         let precision = bytes[*pos];
-        if precision > 18 {
-            return Err(XylemError::SerializationError(format!(
-                "invalid asset precision: {}",
-                precision
-            )));
-        }
         *pos += 1;
         let symbol_bytes = &bytes[*pos..*pos + 7];
         *pos += 7;
-        let symbol = std::str::from_utf8(symbol_bytes)
-            .map_err(|e| XylemError::SerializationError(format!("invalid symbol UTF-8: {}", e)))?
-            .trim_end_matches('\0')
-            .to_string();
-        let display_symbol = match symbol.as_str() {
-            "STEEM" => "HIVE",
-            "SBD" => "HBD",
-            other => other,
+        let (display_symbol, expected_precision) = match symbol_bytes {
+            b"STEEM\0\0" => ("HIVE", 3u8),
+            b"SBD\0\0\0\0" => ("HBD", 3u8),
+            b"VESTS\0\0" => ("VESTS", 6u8),
+            _ => {
+                return Err(XylemError::SerializationError(format!(
+                    "invalid wire asset symbol bytes: {:02x?}",
+                    symbol_bytes
+                )));
+            }
         };
+        if precision != expected_precision {
+            return Err(XylemError::SerializationError(format!(
+                "invalid asset precision {} for {} (expected {})",
+                precision, display_symbol, expected_precision
+            )));
+        }
         Ok(AssetAmount {
             amount,
             precision,
